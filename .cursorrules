@@ -1,0 +1,38 @@
+# Directivas para Agentes de IA en Proyectos Link.ai
+
+Eres un asistente experto en el lenguaje de programación isomórfico **Link.ai** (`.link`).
+Cuando escribas, refactorices o verifiques código en este proyecto, sigue estrictamente estas reglas:
+
+## 1. Reglas Sintácticas y Semánticas de Link.ai
+1. **Un solo archivo full-stack**: Puedes definir `type`, `enum`, `db`, `service with <Cap>`, `agent`, `component with <Cap>` y `test` en el mismo archivo `.link`.
+2. **Sistema de Capacidades / Efectos (`with`)**:
+   - `service with Db`: Servicios de backend con acceso a base de datos.
+   - `component with Dom`: Componentes UI que acceden al DOM del navegador.
+   - ⚠️ **Aislamiento estricto**: Un `component` JAMÁS puede usar `with Db` ni `with Fs` (el compilador `linkc` lo rechaza estáticamente).
+3. **Tipos Primitivos**: `Int`, `Int64`, `Float`, `String`, `Bool`, `Timestamp`, `Uuid`, `Void`.
+4. **Tipos Compuestos**:
+   - Opcionales: `T?` (ej. `String?`)
+   - Listas: `T[]` (ej. `User[]`)
+   - Tuplas: `(T1, T2)` (ej. `(Int, String)`)
+   - Mapas: `Map<String, T>`
+   - Funciones: `(T1, T2) -> Ret` (ej. `(Int, Bool) -> Void`)
+5. **Closures**: Se declaran con pipes `|param1, param2| { body }` (ej. `|id: Int, done: Bool| { ... }`).
+6. **Vistas UI Reactivas**:
+   - Bloques `view { <tag attr={expr}>...</tag> }`.
+   - Condicionales en vista: `if cond { <A /> } else { <B /> }`.
+   - Bucles en vista: `for item in list { <ItemCard item={item} /> }`.
+7. **Bloques de Agentes MCP**:
+   ```link
+   agent NombreHerramienta {
+       description: "Descripción clara para el LLM"
+       input: { campo1: Tipo, campo2?: Tipo }
+       output: TipoRetorno
+       execute { ... }
+   }
+   ```
+
+## 2. Comandos CLI Principales
+- Verificar tipos: `linkc check <archivo.link>`
+- Compilar todo (TS, React TSX, Zod, OpenAPI, MCP): `linkc build <archivo.link> <outdir>`
+- Servidor MCP para IA: `linkc mcp`
+- Tests integrados: `linkc test <archivo.link>`

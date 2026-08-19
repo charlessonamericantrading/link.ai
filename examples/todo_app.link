@@ -1,0 +1,135 @@
+// Link.ai v0.2 — Full-Stack Isomorphic AI-Native Application Example
+// Este archivo contiene Backend (Service + DB), AI Agent Blocks y Frontend UI (Component) en un solo archivo.
+
+type Task = {
+    id: Int,
+    title: String,
+    completed: Bool,
+    createdAt: Timestamp,
+}
+
+db {
+    tasks: Task[],
+}
+
+// ---- BACKEND: Servicio con capacidad Db ----
+service TaskService with Db {
+    rpc list() -> Task[] {
+        db.tasks.all()
+    }
+
+    rpc create(title: String) -> Task {
+        db.tasks.insert(Task {
+            id: 0,
+            title: title,
+            completed: false,
+            createdAt: now(),
+        })
+    }
+
+    rpc toggle(id: Int, completed: Bool) -> Task {
+        db.tasks.applyPatch(id, Task { id: id, title: "", completed: completed, createdAt: now() })
+    }
+
+    rpc remove(id: Int) -> Bool {
+        db.tasks.delete(id)
+    }
+}
+
+// ---- AI AGENT TOOL: Bloque de Agente para LLMs / MCP ----
+agent TaskAssistant {
+    description: "Analiza la lista de tareas y sugiere prioridades según el estado actual"
+    input: {
+        filterDone?: Bool,
+    }
+    output: String
+    execute {
+        "Total de tareas analizadas correctamente."
+    }
+}
+
+// ---- FRONTEND: Componentes Reactivos UI (Target: Browser / DOM) ----
+component TaskItem(task: Task, onToggle: (Int, Bool) -> Void, onDelete: (Int) -> Void) {
+    view {
+        <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm border border-gray-100 mb-2">
+            <div class="flex items-center space-x-3">
+                <input
+                    type="checkbox"
+                    checked={task.completed}
+                    onChange={|_: Bool| { onToggle(task.id, !task.completed); }}
+                    class="h-4 w-4 text-blue-600 rounded"
+                />
+                <span class={if task.completed { "line-through text-gray-400" } else { "text-gray-800" }}>
+                    {task.title}
+                </span>
+            </div>
+            <button
+                onClick={|_: String| { onDelete(task.id); }}
+                class="text-red-500 hover:text-red-700 text-sm font-medium"
+            >
+                {"Eliminar"}
+            </button>
+        </div>
+    }
+}
+
+component TaskApp with Dom {
+    state tasks: Task[] = []
+    state newTitle: String = ""
+    state loading: Bool = true
+
+    onMount {
+        tasks = TaskService.list();
+        loading = false;
+    }
+
+    view {
+        <div class="max-w-md mx-auto mt-10 p-6 bg-slate-50 rounded-2xl shadow-lg font-sans">
+            <h1 class="text-2xl font-bold text-gray-900 mb-4">
+                {"Link.ai Tasks"}
+            </h1>
+            
+            <div class="flex gap-2 mb-6">
+                <input
+                    type="text"
+                    placeholder="¿Qué necesitas hacer hoy?"
+                    value={newTitle}
+                    onChange={|e: String| { newTitle = e; }}
+                    class="flex-1 px-4 py-2 rounded-lg border border-gray-300 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <button
+                    onClick={|_: String| {
+                        let created = TaskService.create(newTitle);
+                        tasks = TaskService.list();
+                        newTitle = "";
+                    }}
+                    class="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-lg"
+                >
+                    {"Agregar"}
+                </button>
+            </div>
+
+            if loading {
+                <div class="text-center py-6 text-gray-500">
+                    {"Cargando tareas..."}
+                </div>
+            } else {
+                <div class="task-list">
+                    for t in tasks {
+                        <TaskItem
+                            task={t}
+                            onToggle={|id: Int, done: Bool| {
+                                TaskService.toggle(id, done);
+                                tasks = TaskService.list();
+                            }}
+                            onDelete={|id: Int| {
+                                TaskService.remove(id);
+                                tasks = TaskService.list();
+                            }}
+                        />
+                    }
+                </div>
+            }
+        </div>
+    }
+}

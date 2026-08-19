@@ -1,0 +1,67 @@
+# Link.ai — Full-Stack Isomorphic AI-Native Programming Language
+> Un solo lenguaje. Un solo sistema de tipos. Cero desincronización. Diseñado para Agentes de IA y Humanos.
+
+## Visión General
+Link.ai (`.link`) es un lenguaje de programación de tipado estático e inferencia bidireccional diseñado para unificar Frontend React/Solid, Backend RPC, Base de Datos Tipada y Bloques de Agentes MCP en un único archivo fuente.
+
+## Estructura de un Archivo `.link`
+```link
+// 1. Tipos de Datos Isomórficos
+type User = {
+    id: Int,
+    name: String,
+    email: String?,
+    createdAt: Timestamp,
+}
+
+// 2. Base de Datos Tipada Embebida
+db {
+    users: User[],
+}
+
+// 3. Backend Service con Sistema de Capacidades / Efectos
+service UserService with Db {
+    rpc list() -> User[] {
+        db.users.all()
+    }
+    rpc create(name: String, email: String?) -> User {
+        db.users.insert(User { id: 0, name: name, email: email, createdAt: now() })
+    }
+}
+
+// 4. Bloques de Agente Nativo (MCP / LLM Tools)
+agent UserAssistant {
+    description: "Busca y resume usuarios registrados"
+    input: { query: String }
+    output: String
+    execute {
+        let matches = db.users.all().filter(|u: User| { u.name == query });
+        "Encontrados: " + matches.length().toString()
+    }
+}
+
+// 5. Componentes Frontend UI (Target: Browser / DOM)
+component UserList(users: User[], onSelect: (Int) -> Void) {
+    view {
+        <div class="user-container">
+            <h1>{"Usuarios Link.ai"}</h1>
+            for u in users {
+                <div class="user-row" onClick={|_| { onSelect(u.id); }}>
+                    <span>{u.name}</span>
+                </div>
+            }
+        </div>
+    }
+}
+```
+
+## CLI del Compilador (`linkc`)
+- `linkc new <nombre>`: Inicializa un nuevo proyecto Link.ai.
+- `linkc build <app.link> <outdir>`: Compila contratos TypeScript, cliente RPC, hooks React, componentes TSX, esquemas Zod, OpenAPI y manifiesto MCP.
+- `linkc serve <app.link> <puerto>`: Inicia servidor backend con SQLite embebido y SSE streaming.
+- `linkc test <app.link>`: Ejecuta tests integrados de comportamiento.
+- `linkc mcp`: Inicia el servidor Model Context Protocol (MCP) nativo vía stdio para Cursor, Claude y agentes de IA.
+- `linkc fmt <app.link>`: Formateador canónico de código fuente.
+- `linkc lint <app.link>`: Analizador estático de calidad y variables no utilizadas.
+- `linkc doc <app.link>`: Generador de documentación interactiva HTML.
+- `linkc docker <app.link>`: Generador de Dockerfile y compose listos para producción.

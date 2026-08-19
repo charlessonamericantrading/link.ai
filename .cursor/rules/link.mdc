@@ -1,0 +1,15 @@
+---
+description: Reglas y sintaxis para el lenguaje Link.ai (.link)
+globs: **/*.link
+---
+
+# Reglas de Codificación para Link.ai (.link)
+
+- Utiliza tipos de datos isomórficos estrictos (`type`, `enum`, `Result<T, E>`).
+- En componentes UI (`component`), maneja el estado con `state nombre: Tipo = valorInicial`.
+- En componentes UI, el ciclo de montaje se define con `onMount { ... }`.
+- En servicios (`service`), declara las capacidades necesarias con `with Db`, `with Net`, etc.
+- No uses sintaxis de ternarios `? :`; utiliza `if cond { a } else { b }`.
+- Los closures usan la sintaxis `|arg1: Tipo, arg2: Tipo| { cuerpo; }`.
+- Cada sentencia termina en `;`.
+- Para herramientas de IA, utiliza bloques `agent ToolName { description: "...", input: { ... }, output: Ty, execute { ... } }`.

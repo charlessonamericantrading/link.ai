@@ -1,0 +1,488 @@
+// Servidor HTTP mínimo que expone cada `rpc`/`stream` como POST
+// /{Service}/{method}, leyendo argumentos como un objeto JSON (el mismo
+// shape que produce client.ts) y devolviendo el resultado serializado. CORS
+// abierto porque el frontend de la demo corre en otro puerto (ver
+// examples/frontend/).
+//
+// `stream` (GRAMMAR.md §2.1, streaming real v0): el CÓMPUTO (`invoke_rpc`)
+// siempre corre en el loop principal, igual que cualquier `rpc` normal --
+// solo la ESCRITURA de los eventos SSE (potencialmente lenta si el cliente
+// lee despacio) se manda a un hilo aparte, así no bloquea al servidor de
+// aceptar el resto de las conexiones mientras un stream largo todavía se
+// está enviando. Diseño revisado durante la ronda de closures (GRAMMAR.md
+// §3.10): `Value::Closure` guarda un `Env` (`Rc<RefCell<Value>>>`, no
+// `Send`), así que `Value`/`Db`/`Program` ya no pueden cruzar un borde de
+// hilo -- de ahí que `invoke_rpc` (que sí los toca) tenga que quedarse en
+// el hilo principal, y el hilo de escritura reciba solamente el resultado
+// YA CONVERTIDO a `serde_json::Value` (sin ningún `Rc` adentro, `Send` de
+// sobra) más el propio `Request` (`Send` por diseño de tiny_http).
+//
+// Push real v0 (GRAMMAR.md §3.16): un `stream` cuyo cuerpo matchea el
+// shape reconocido (`ast::recognize_live_subscribe`) NUNCA pasa por
+// `invoke_rpc_with_sessions` -- `live_subscribe_collection` lo detecta
+// ANTES, y `Db::subscribe` (sincrónico, hilo principal) da la foto inicial
+// más un `Receiver<serde_json::Value>` que el hilo escritor
+// (`write_live_stream`) bloquea leyendo indefinidamente. Mismo respeto por
+// el límite de `Send` de arriba: lo único que cruza al hilo escritor es
+// JSON puro, nunca `Db`/`Value`.
+
+use super::db::Db;
+use super::session::SessionStore;
+use super::{invoke_rpc_with_sessions, is_stream_member, live_subscribe_collection, required_auth};
+use crate::ast::Annotation;
+use crate::ast::Program;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+
+/// Un id incremental por request -- lo único que hace falta para poder
+/// correlacionar líneas de log una vez que hay más de un hilo escribiendo a
+/// stdout al mismo tiempo (cada `stream` corre en el suyo, para la escritura).
+/// Prerrequisito parcial de observabilidad real (PLAN.md §4, Fase 2) --
+/// ver `log_done` para el resto.
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Tracing estructurado por RPC (GRAMMAR.md §2.1, auditoría post-push):
+/// una sola línea por request COMPLETADA, formato `clave=valor` (greppable
+/// sin parsear JSON, mismo espíritu que el logging de texto de `tracing`/
+/// Heroku -- no se suma la dependencia `tracing` para esto, `println!` ya
+/// alcanza). `req_id` (existía desde antes, ver arriba) correlaciona esta
+/// línea con la de "request recibida"; `method` es `None` para los casos
+/// que nunca llegan a resolver `{service}.{rpc}` (ej. un 404 por URL mal
+/// formada). `extra` es libre -- `error="..."` en una falla,
+/// `sent=N total=M` en un stream, o simplemente vacío en un 200 normal.
+fn log_done(req_id: u64, method: Option<&str>, status: u16, start: std::time::Instant, extra: &str) {
+    let elapsed_ms = start.elapsed().as_millis();
+    let method_field = method.unwrap_or("-");
+    if extra.is_empty() {
+        println!("[req {req_id}] method={method_field} status={status} duration_ms={elapsed_ms}");
+    } else {
+        println!("[req {req_id}] method={method_field} status={status} duration_ms={elapsed_ms} {extra}");
+    }
+}
+
+pub fn serve(program: Program, port: u16, db_path: PathBuf) {
+    let server = tiny_http::Server::http(("0.0.0.0", port))
+        .unwrap_or_else(|e| panic!("no se pudo iniciar el servidor en el puerto {port}: {e}"));
+    // Db::new(&program, &db_path), NO Db::seeded(): una colección real
+    // (persistida en `db_path`, GRAMMAR.md §3.17) por cada una que el
+    // programa DECLARA. `Db::seeded()` es un fixture de tests/demo que
+    // inserta una colección "users" hardcodeada e ignora el programa por
+    // completo -- que fuera lo que usaba el servidor real era un bug
+    // encontrado en la auditoría, con dos síntomas confirmados: un programa
+    // con `db { items: Item[] }` tipaba y después daba 500 "colección
+    // desconocida: 'items'" en cada rpc; y uno que sí declaraba `users`
+    // pero con otra forma recibía los campos del `User` del demo, que su
+    // propio tipo no tiene.
+    let db = Db::new(&program, &db_path);
+    // Auth v0 (GRAMMAR.md §3.14): vive mientras el proceso corre, igual que
+    // `db` -- sin expiración, sin persistencia entre reinicios.
+    let sessions = SessionStore::new();
+    println!("c-script server escuchando en http://localhost:{port}  (Ctrl+C para detener)");
+
+    for mut request in server.incoming_requests() {
+        if *request.method() == tiny_http::Method::Options {
+            let _ = request.respond(cors_response(204, String::new()));
+            continue;
+        }
+
+        let req_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        let path = request.url().to_string();
+        println!("[req {req_id}] {} {path}", request.method());
+
+        let mut body = String::new();
+        let _ = request.as_reader().read_to_string(&mut body);
+
+        if path == "/" || path == "/health" || path == "/status" {
+            let services: Vec<String> = program
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    crate::ast::Item::Service(s) => Some(s.name.clone()),
+                    _ => None,
+                })
+                .collect();
+            let health_json = serde_json::json!({
+                "status": "ok",
+                "engine": "c-script",
+                "version": "1.0.0",
+                "services": services
+            })
+            .to_string();
+            let _ = request.respond(cors_response(200, health_json));
+            log_done(req_id, Some("health"), 200, start, "");
+            continue;
+        }
+
+        let Some((service_name, rpc_name)) = parse_path(&path) else {
+            let _ = request.respond(cors_response(404, error_json("URL debe tener la forma /Service/method")));
+            log_done(req_id, None, 404, start, "");
+            continue;
+        };
+        let method = format!("{service_name}.{rpc_name}");
+
+        // El gate de autorización corre ACÁ, antes de `parse_args`/
+        // `json_to_typed_value` en cualquiera de las dos ramas de abajo --
+        // un rpc protegido rechaza la request sin filtrar el shape de sus
+        // parámetros a través de un 400 detallado antes de que el caller
+        // pruebe estar autorizado (GRAMMAR.md §3.14).
+        let token = extract_bearer_token(&request);
+        if let Err((status, msg)) = check_auth_gate(&program, &sessions, token.as_deref(), service_name, rpc_name) {
+            let _ = request.respond(cors_response(status, error_json(msg)));
+            log_done(req_id, Some(&method), status, start, &format!("error={msg:?}"));
+            continue;
+        }
+
+        if is_stream_member(&program, service_name, rpc_name) {
+            // Push real v0 (GRAMMAR.md §3.16): si el cuerpo matchea el
+            // shape reconocido (`ast::recognize_live_subscribe`), esto NUNCA
+            // llega a invocar `invoke_rpc_with_sessions` -- `Db::subscribe`
+            // (hilo principal, sincrónico) da la foto inicial + un
+            // `Receiver` que el hilo escritor bloquea leyendo para siempre.
+            // Cualquier otro stream sigue el camino de List<T> de siempre,
+            // sin cambios, más abajo.
+            if let Some(collection) = live_subscribe_collection(&program, service_name, rpc_name) {
+                match db.subscribe(collection) {
+                    Ok((snapshot, events)) => {
+                        std::thread::spawn(move || write_live_stream(request, snapshot, events, req_id, method, start));
+                    }
+                    Err(e) => {
+                        let status = status_for(&e);
+                        let msg = e.to_string();
+                        let _ = request.respond(cors_response(status, error_json(&msg)));
+                        log_done(req_id, Some(&method), status, start, &format!("error={msg:?}"));
+                    }
+                }
+                continue;
+            }
+
+            let args_json = match parse_args(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = request.respond(cors_response(400, error_json(&e)));
+                    log_done(req_id, Some(&method), 400, start, &format!("error={e:?}"));
+                    continue;
+                }
+            };
+            // invoke_rpc_with_sessions corre ACÁ, en el hilo principal --
+            // ver el porqué en el comentario de arriba del módulo. Lo único
+            // que cruza al hilo de escritura es `elements` (ya JSON puro) y
+            // `request`.
+            let elements = match invoke_rpc_with_sessions(&program, service_name, rpc_name, &args_json, &db, &sessions, token.as_deref()) {
+                Ok(json) => json.as_array().cloned().expect(
+                    "check_rpc (checker.rs) exige que el cuerpo de un stream sea List<T> -- invoke_rpc no puede devolver otra cosa acá",
+                ),
+                Err(e) => {
+                    let status = status_for(&e);
+                    let msg = e.to_string();
+                    let _ = request.respond(cors_response(status, error_json(&msg)));
+                    log_done(req_id, Some(&method), status, start, &format!("error={msg:?}"));
+                    continue;
+                }
+            };
+            std::thread::spawn(move || write_stream(request, elements, req_id, method, start));
+            continue;
+        }
+
+        let (status, response_body) =
+            handle_rpc(&program, &db, &sessions, token.as_deref(), service_name, rpc_name, &body);
+        // `response_body` en una falla es `{"error": "<mensaje>"}`
+        // (`error_json`, más abajo) -- se extrae el mensaje solo para el
+        // log en vez de loguear el JSON completo escapado adentro de otro
+        // string (`error="{\"error\":\"...\"}"`, técnicamente correcto
+        // pero feo de leer); si el body no tiene esa forma exacta por
+        // algún motivo, cae al body crudo en vez de esconder la falla.
+        let extra = if status >= 400 {
+            let message = serde_json::from_str::<serde_json::Value>(&response_body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str().map(str::to_string)))
+                .unwrap_or_else(|| response_body.clone());
+            format!("error={message:?}")
+        } else {
+            String::new()
+        };
+        let _ = request.respond(cors_response(status, response_body));
+        log_done(req_id, Some(&method), status, start, &extra);
+    }
+}
+
+fn parse_path(path: &str) -> Option<(&str, &str)> {
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match segments.as_slice() {
+        [service, rpc] => Some((service, rpc)),
+        _ => None,
+    }
+}
+
+fn parse_args(body: &str) -> Result<serde_json::Value, String> {
+    if body.trim().is_empty() {
+        Ok(serde_json::json!({}))
+    } else {
+        serde_json::from_str(body).map_err(|e| format!("JSON inválido: {e}"))
+    }
+}
+
+/// El header `Authorization: Bearer <token>`, si vino -- `None` para
+/// "faltaba", "el prefijo 'Bearer ' no estaba", o "había más de un header
+/// Authorization" (ambigüedad de smuggling entre proxy/origin, tratada como
+/// anónima en vez de elegir una arbitrariamente). Nunca panica con un header
+/// malformado: cualquier caso raro simplemente cae a `None` (anónimo), que
+/// `check_auth_gate` ya sabe traducir a 401 si el rpc lo requiere.
+fn extract_bearer_token(request: &tiny_http::Request) -> Option<String> {
+    let matches: Vec<&str> =
+        request.headers().iter().filter(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str()).collect();
+    let [raw] = matches[..] else { return None };
+    raw.strip_prefix("Bearer ").map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
+}
+
+/// ¿Puede ESTA request llamar a `{service_name}.{rpc_name}`? La ÚNICA
+/// decisión de autorización de todo el servidor -- vive acá, no en el
+/// intérprete (`runtime/mod.rs`), que solo recibe `sessions`/`token` ya
+/// resueltos para que `auth.createSession`/`destroySession` funcionen
+/// dentro de un cuerpo. Nunca construye ningún `Value` del intérprete: solo
+/// compara strings contra lo que `SessionStore` ya guarda.
+fn check_auth_gate(
+    program: &Program,
+    sessions: &SessionStore,
+    token: Option<&str>,
+    service_name: &str,
+    rpc_name: &str,
+) -> Result<(), (u16, &'static str)> {
+    // `None` cubre "sin anotación" Y "rpc desconocido" -- ese segundo caso
+    // lo detecta con el error real `invoke_rpc_with_sessions` más abajo.
+    let Some(annotation) = required_auth(program, service_name, rpc_name) else {
+        return Ok(());
+    };
+    let Some(tok) = token else {
+        return Err((401, "se requiere autenticación"));
+    };
+    let Some((role_enum, role_variant)) = sessions.role_for(tok) else {
+        return Err((401, "se requiere autenticación"));
+    };
+    match annotation {
+        Annotation::Authenticated => Ok(()),
+        Annotation::Requires { enum_name, variant_name }
+            if &role_enum == enum_name && &role_variant == variant_name =>
+        {
+            Ok(())
+        }
+        // A propósito NO nombra el rol exigido en el mensaje -- a
+        // diferencia del nombre del rpc (ya público vía el client.ts/
+        // contract.d.ts generado), qué rol hace falta para cada operación
+        // es política interna del server; regalarla en el body le daría a
+        // cualquiera con un token de bajo privilegio un mapeo completo
+        // endpoint->rol gratis (hallado en el review adversarial).
+        Annotation::Requires { .. } => Err((403, "no tenés permiso para esta operación")),
+    }
+}
+
+fn handle_rpc(
+    program: &Program,
+    db: &Db,
+    sessions: &SessionStore,
+    token: Option<&str>,
+    service_name: &str,
+    rpc_name: &str,
+    body: &str,
+) -> (u16, String) {
+    let args_json = match parse_args(body) {
+        Ok(v) => v,
+        Err(e) => return (400, error_json(&e)),
+    };
+    match invoke_rpc_with_sessions(program, service_name, rpc_name, &args_json, db, sessions, token) {
+        Ok(result) => (200, result.to_string()),
+        Err(e) => (status_for(&e), error_json(&e.to_string())),
+    }
+}
+
+/// Un request que no matchea el contrato declarado es culpa del CLIENTE
+/// (400), no del servidor (500) -- devolver 500 haría parecer que el
+/// backend se rompió cuando en realidad rechazó correctamente algo mal
+/// formado. Es la contraparte servidor del `LinkValidationError` que el
+/// cliente generado ya lanza para respuestas que no matchean.
+fn status_for(e: &super::RuntimeError) -> u16 {
+    match e.kind {
+        super::ErrorKind::BadRequest => 400,
+        super::ErrorKind::Runtime => 500,
+    }
+}
+
+/// Corre enteramente en su propio hilo -- pero a diferencia de la primera
+/// versión de este código, ya NO invoca `invoke_rpc` (ver el porqué al
+/// inicio del módulo: `Value::Closure` rompió `Send` para `Value`/`Db`/
+/// `Program`). `elements` ya es JSON puro (`serde_json::Value` no tiene
+/// ningún `Rc` adentro), así que lo único que este hilo hace es escribir
+/// bytes a un socket -- exactamente lo único que de verdad necesitaba correr
+/// aparte (un cliente lento leyendo no debe bloquear al servidor de aceptar
+/// otras conexiones).
+///
+/// Alcance v0 explícito (GRAMMAR.md §3.13): `elements` es una secuencia YA
+/// CALCULADA -- invoke_rpc evaluó el cuerpo COMPLETO en el hilo principal
+/// antes de spawnear esto (el checker ya exige que ese cuerpo sea `List<T>`).
+/// Esto es lo que sigue corriendo un `stream` que NO matchea el shape de
+/// push real reconocido por `live_subscribe_collection` -- ver
+/// `write_live_stream`, más abajo, para el caso que sí anuncia eventos
+/// futuros de verdad.
+fn write_stream(request: tiny_http::Request, elements: Vec<serde_json::Value>, req_id: u64, method: String, start: std::time::Instant) {
+    // Escrito a mano en vez de tiny_http::Response + request.respond(): ese
+    // camino sólo llama flush() UNA vez, al final (request.rs::respond_impl),
+    // sobre un BufWriter::with_capacity(1024, ...) (client.rs) que envuelve
+    // el socket real. Confirmado con un spike aislado (no solo lectura de
+    // fuente): un Read que produce datos de a poco con sleeps en el medio
+    // NO llega incrementalmente por esa vía -- todo el body sale junto,
+    // recién al cerrar la respuesta. into_writer() da acceso directo al
+    // mismo BufWriter, y un flush() manual por evento SÍ fuerza cada uno al
+    // socket en el momento, que es todo lo que un BufWriter::flush() hace
+    // (ignora su capacity interno y escribe lo que tenga acumulado).
+    //
+    // Transfer-Encoding: chunked explícito (framing hecho a mano, sin
+    // chunked_transfer::Encoder -- ese vive adentro de Response::raw_print,
+    // que es justo el camino que este código bypassea) en vez de confiar
+    // en "sin Content-Length + Connection: close = el body termina cuando
+    // se cierra la conexión" (válido por RFC 7230 §3.3.3 regla 7, y el
+    // primer diseño de este código usaba eso): un spike con un cliente TCP
+    // crudo mostró que la conexión sí se cerraba bien, pero probando
+    // después con el client.ts GENERADO de verdad (fetch() nativo de
+    // Node, sobre undici) el `for await` nunca veía el done:true final y
+    // se quedaba colgado esperando más datos -- undici no trata
+    // "connection: close sin framing explícito" como señal confiable de
+    // fin de body bajo HTTP/1.1. Chunked es la señal que todo cliente
+    // HTTP/1.1 (fetch, curl, EventSource) sabe reconocer sin ambigüedad.
+    let mut writer = request.into_writer();
+    let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    if writer.write_all(header).is_err() {
+        log_done(req_id, Some(&method), 0, start, "client_disconnected=true stage=before_first_byte");
+        return;
+    }
+    let _ = writer.flush();
+
+    let total = elements.len();
+    let mut sent = 0usize;
+    for element in &elements {
+        let frame = format!("data: {element}\n\n");
+        match write_chunk(&mut writer, frame.as_bytes()) {
+            Ok(()) => sent += 1,
+            Err(e) => {
+                // BrokenPipe/ConnectionAborted/ConnectionReset, según la
+                // plataforma -- el cliente cerró la conexión a mitad de
+                // stream. Confirmado con un spike aislado: el PRÓXIMO
+                // write() después de que el cliente cierra falla con este
+                // error de inmediato, nunca se queda esperando -- así que
+                // cortar acá alcanza para no dejar un hilo colgado por una
+                // conexión abandonada. No hay nada más que limpiar: la
+                // lista ya estaba completamente calculada en memoria de
+                // entrada.
+                log_done(
+                    req_id,
+                    Some(&method),
+                    200,
+                    start,
+                    &format!("client_disconnected=true kind={:?} sent={sent} total={total}", e.kind()),
+                );
+                return;
+            }
+        }
+    }
+    // Chunk final de longitud 0 -- lo que le dice al cliente "esto es
+    // todo" bajo Transfer-Encoding: chunked (mismo terminador que emite
+    // chunked_transfer::Encoder internamente, acá escrito a mano por la
+    // misma razón que el resto de este framing).
+    let _ = writer.write_all(b"0\r\n\r\n").and_then(|_| writer.flush());
+    log_done(req_id, Some(&method), 200, start, &format!("sent={sent} total={total}"));
+}
+
+/// Push real v0 (GRAMMAR.md §3.16): a diferencia de `write_stream`,
+/// `events` NO es una secuencia agotada -- es el extremo lector de un
+/// canal que `Db::publish` alimenta cada vez que `insert`/`applyPatch`
+/// mutan `collection`, desde el hilo PRINCIPAL (nunca desde acá). Este
+/// hilo corre `for event in &events` (`Receiver` implementa `Iterator`,
+/// bloqueando hasta el próximo mensaje) indefinidamente -- exactamente lo
+/// correcto para un "watch" que en efecto nunca termina por su cuenta,
+/// mientras el cliente siga conectado. `snapshot` sale primero, como
+/// eventos SSE comunes, para que un cliente recién conectado vea el
+/// estado actual antes de cualquier cambio futuro.
+///
+/// Ningún estado nuevo que limpiar al salir: `writer` y `events` se
+/// dropean acá (cierran el socket y el extremo lector del canal). Recién
+/// en la PRÓXIMA publicación a `collection` es cuando `Db::publish` nota
+/// que el `SyncSender` pareja ya no tiene receptor y lo poda -- lazy, no
+/// eager (ver `Db::publish`).
+fn write_live_stream(
+    request: tiny_http::Request,
+    snapshot: Vec<serde_json::Value>,
+    events: Receiver<serde_json::Value>,
+    req_id: u64,
+    method: String,
+    start: std::time::Instant,
+) {
+    let mut writer = request.into_writer();
+    let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    if writer.write_all(header).is_err() {
+        log_done(req_id, Some(&method), 0, start, "client_disconnected=true stage=before_first_byte");
+        return;
+    }
+    let _ = writer.flush();
+
+    let mut sent = 0usize;
+    for element in &snapshot {
+        if write_chunk(&mut writer, format!("data: {element}\n\n").as_bytes()).is_err() {
+            log_done(req_id, Some(&method), 200, start, &format!("client_disconnected=true stage=snapshot sent={sent}"));
+            return;
+        }
+        sent += 1;
+    }
+    // Bloquea ESTE hilo (nunca el principal) hasta el próximo evento --
+    // mismo manejo de desconexión que `write_stream`: el próximo write()
+    // sobre un socket cerrado falla de inmediato (BrokenPipe/etc.), nunca
+    // se queda esperando.
+    for event in &events {
+        if write_chunk(&mut writer, format!("data: {event}\n\n").as_bytes()).is_err() {
+            log_done(req_id, Some(&method), 200, start, &format!("client_disconnected=true stage=live sent={sent}"));
+            return;
+        }
+        sent += 1;
+    }
+    let _ = writer.write_all(b"0\r\n\r\n").and_then(|_| writer.flush());
+    log_done(req_id, Some(&method), 200, start, &format!("sent={sent}"));
+}
+
+/// Un chunk de HTTP chunked transfer encoding: tamaño en hex + CRLF + datos
+/// + CRLF (RFC 7230 §4.1).
+///
+/// `write_all` + `flush` en la MISMA llamada (no solo al final del stream)
+/// es lo que hace que esto llegue de verdad incremental al cliente -- ver
+/// el comentario más arriba sobre por qué into_writer() en vez de
+/// Response::respond().
+fn write_chunk(writer: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
+    write!(writer, "{:x}\r\n", data.len())?;
+    writer.write_all(data)?;
+    writer.write_all(b"\r\n")?;
+    writer.flush()
+}
+
+fn error_json(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
+}
+
+fn cors_response(status: u16, body: String) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    let content_type = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap();
+    let allow_origin = tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
+    let allow_methods =
+        tiny_http::Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"POST, GET, OPTIONS"[..]).unwrap();
+    // "Authorization" agregado para auth v0 (GRAMMAR.md §3.14): sin esto,
+    // cualquier browser real rechaza el preflight OPTIONS apenas el cliente
+    // generado manda ese header (ver push_fetch_call en ts_emit.rs), y la
+    // request real nunca llega a salir -- ni siquiera es que el servidor la
+    // rechace, el propio browser la bloquea antes de intentarla.
+    let allow_headers =
+        tiny_http::Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, Authorization"[..])
+            .unwrap();
+    tiny_http::Response::from_string(body)
+        .with_status_code(status)
+        .with_header(content_type)
+        .with_header(allow_origin)
+        .with_header(allow_methods)
+        .with_header(allow_headers)
+}

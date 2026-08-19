@@ -1,0 +1,164 @@
+// Link.ai v0.2 — E-Commerce Store with AI Purchasing Agent & React Catalog
+
+type Product = {
+    id: Int,
+    name: String,
+    price: Float,
+    stock: Int,
+    category: String,
+    createdAt: Timestamp,
+}
+
+type Order = {
+    id: Int,
+    productId: Int,
+    quantity: Int,
+    total: Float,
+    customerEmail: String,
+    status: OrderStatus,
+    createdAt: Timestamp,
+}
+
+enum OrderStatus {
+    Pending,
+    Paid,
+    Shipped,
+    Cancelled,
+}
+
+db {
+    products: Product[],
+    orders: Order[],
+}
+
+// ---- BACKEND: Servicio de Inventario y Ventas ----
+service StoreService with Db {
+    rpc listProducts() -> Product[] {
+        db.products.all()
+    }
+
+    rpc getProduct(id: Int) -> Product? {
+        db.products.find(id)
+    }
+
+    rpc addProduct(name: String, price: Float, stock: Int, category: String) -> Product {
+        db.products.insert(Product {
+            id: 0,
+            name: name,
+            price: price,
+            stock: stock,
+            category: category,
+            createdAt: now(),
+        })
+    }
+
+    rpc placeOrder(productId: Int, quantity: Int, customerEmail: String) -> Order? {
+        let matching = db.products.all().filter(|p: Product| { p.id == productId });
+        if matching.length() > 0 {
+            let p = matching[0];
+            if p.stock >= quantity {
+                let total = p.price * quantity.toFloat();
+                db.products.applyPatch(productId, Product {
+                    id: productId,
+                    name: p.name,
+                    price: p.price,
+                    stock: p.stock - quantity,
+                    category: p.category,
+                    createdAt: p.createdAt,
+                });
+                db.orders.insert(Order {
+                    id: 0,
+                    productId: productId,
+                    quantity: quantity,
+                    total: total,
+                    customerEmail: customerEmail,
+                    status: OrderStatus.Paid {},
+                    createdAt: now(),
+                })
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+    }
+}
+
+// ---- AI AGENT: Herramienta Inteligente para Compras Asistidas por LLM / MCP ----
+agent SmartBuyerAssistant {
+    description: "Recomienda productos disponibles dentro de un presupuesto máximo y realiza la compra si se aprueba"
+    input: {
+        maxBudget: Float,
+        category?: String,
+        customerEmail: String,
+    }
+    output: String
+    execute {
+        let allProducts = db.products.all();
+        "Catálogo consultado para " + customerEmail
+    }
+}
+
+// ---- FRONTEND: Catálogo de Productos React TSX ----
+component ProductCard(product: Product, onBuy: (Int) -> Void) {
+    view {
+        <div class="border rounded-xl p-4 shadow-sm hover:shadow-md transition bg-white flex flex-col justify-between">
+            <div>
+                <span class="text-xs font-semibold px-2 py-1 bg-indigo-50 text-indigo-700 rounded-full">
+                    {product.category}
+                </span>
+                <h3 class="font-bold text-lg text-gray-900 mt-2">
+                    {product.name}
+                </h3>
+                <p class="text-2xl font-extrabold text-indigo-600 mt-1">
+                    {"Precio: "}{product.price}
+                </p>
+                <p class="text-sm text-gray-500 mt-1">
+                    {"Stock: "}{product.stock}
+                </p>
+            </div>
+            <button
+                onClick={|_: String| { onBuy(product.id); }}
+                class="mt-4 w-full bg-indigo-600 hover:bg-indigo-700 text-white font-medium py-2 rounded-lg transition"
+            >
+                {"Comprar Ahora"}
+            </button>
+        </div>
+    }
+}
+
+component StoreCatalog with Dom {
+    state products: Product[] = []
+    state email: String = "comprador@link.ai"
+    state notification: String = ""
+
+    onMount {
+        products = StoreService.listProducts();
+    }
+
+    view {
+        <div class="max-w-6xl mx-auto p-8">
+            <header class="mb-8">
+                <h1 class="text-3xl font-extrabold text-gray-900">
+                    {"Tienda Inteligente Link.ai"}
+                </h1>
+                <p class="text-gray-600 mt-1">
+                    {"Aplicación isomórfica con Agente de IA nativo MCP integrado."}
+                </p>
+            </header>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                for item in products {
+                    <ProductCard
+                        product={item}
+                        onBuy={|id: Int| {
+                            let order = StoreService.placeOrder(id, 1, email);
+                            products = StoreService.listProducts();
+                            notification = "¡Orden realizada con éxito!";
+                        }}
+                    />
+                }
+            </div>
+        </div>
+    }
+}

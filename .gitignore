@@ -1,0 +1,23 @@
+# Rust build artifacts
+target/
+compiler/target/
+**/*.rs.bk
+*.pdb
+
+# Node.js / Editor extensions
+node_modules/
+editors/vscode/node_modules/
+editors/vscode/out/
+*.vsix
+
+# Generated test artifacts
+gen/
+*.tmp
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# OS generated files
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,228 @@
+# Especificación Formal: Link (AgentLang) v0.2
+## Lenguaje Full-Stack Isomórfico para la Era de los Agentes de IA
+
+> **Visión:** Un único lenguaje, un único sistema de tipos, cero desincronización y máxima legibilidad para modelos de IA y desarrolladores humanos.
+
+---
+
+## 1. Modelo de Ejecución y Separación de Entornos
+
+Link es un lenguaje **isomórfico** donde los tipos y la lógica de dominio se comparten al 100% entre cliente y servidor, pero el acceso a efectos colaterales e I/O está estrictamente gobernado por un **Sistema de Capacidades (Capabilities)** en tiempo de compilación.
+
+```
+                  ┌───────────────────────────────┐
+                  │      Código Fuente (.link)    │
+                  └───────────────┬───────────────┘
+                                  │
+                                  ▼
+                  ┌───────────────────────────────┐
+                  │        Compilador linkc       │
+                  │  (Type & Capability Checker)  │
+                  └───────────────┬───────────────┘
+                                  │
+          ┌───────────────────────┼───────────────────────┐
+          ▼                       ▼                       ▼
+   Target Shared           Target Browser          Target Server
+  (Lógica de Dominio)    (UI, Estado, DOM)    (RPCs, DB, Auth, Secrets)
+          │                       │                       │
+          ▼                       ▼                       ▼
+    Tipos Comunes         React / Solid TSX         Bun / Rust Axum
+```
+
+---
+
+## 2. Sistema de Capacidades (Capability-Based Effects)
+
+Para evitar la fuga de secretos o llamadas no autorizadas al sistema de archivos/base de datos desde el navegador, Link formaliza los efectos mediante **Capacidades**:
+
+### Capacidades del Sistema:
+* `capability Db { query, insert, update, delete, transaction }`
+* `capability Env { getSecret, getPublic }`
+* `capability Fs { read, write }`
+* `capability Net { listen, fetch }`
+* `capability Dom { render, events, storage }`
+
+### Reglas del Compilador:
+1. **Entorno `browser`:** Solo dispone de capacidades `{ Dom, Net.fetch, Env.getPublic }`.
+2. **Entorno `server`:** Dispone de `{ Db, Env.getSecret, Env.getPublic, Fs, Net.listen, Net.fetch }`.
+3. **Entorno `shared`:** Cero capacidades de I/O (funciones deterministas y puras).
+
+Cualquier intento de invocar funciones o servicios con capacidades restringidas en un componente UI provoca un **error estático de compilación** antes de generar código.
+
+---
+
+## 3. Sistema de Tipos
+
+### 3.1 Tipos Primitivos
+* `Int`: Entero de 64 bits con signo (mapeado a `number` o `bigint` en TS).
+* `Float`: Flotante IEEE 754 de 64 bits.
+* `Bool`: `true` | `false`.
+* `String`: Cadena UTF-8 inmutable.
+* `Timestamp`: Fecha/hora UTC con precisión de milisegundos (ISO-8601).
+* `Uuid`: Identificador único universal v4/v7.
+* `Void`: Ausencia de valor de retorno.
+
+### 3.2 Nullability y Presencia de Campos
+| Sintaxis | Significado | Mapeo TypeScript | JSON en el Cable |
+|---|---|---|---|
+| `field: T` | Obligatorio y presente | `field: T` | `"field": <valor>` |
+| `field: T?` | Presente, pero puede ser `null` | `field: T \| null` | `"field": null` |
+| `field?: T` | Opcional (puede omitirse) | `field?: T` | Clave omitida |
+| `field?: T?`| Opcional o nulable | `field?: T \| null` | Omitida o `null` |
+
+### 3.3 Tipos Algebraicos (ADTs) y Structs
+```link
+type User = {
+    id: Uuid,
+    name: String,
+    email: String,
+    role: Role,
+    avatarUrl?: String?,
+    createdAt: Timestamp,
+}
+
+enum Role {
+    Admin,
+    Member,
+    Guest,
+}
+
+enum Result<T, E> {
+    Ok { value: T },
+    Err { error: E },
+}
+
+enum Option<T> {
+    Some { value: T },
+    None,
+}
+```
+
+---
+
+## 4. Backend: Base de Datos y Servicios RPC
+
+### 4.1 Base de Datos Tipada (`db`)
+```link
+db {
+    users: User[],
+    posts: Post[],
+}
+```
+
+### 4.2 Servicios RPC (`service`)
+```link
+service UserService with Db, Env {
+    @auth(Role.Admin, Role.Member)
+    rpc create(name: String, email: String) -> Result<User, String> {
+        if !email.contains("@") {
+            return Result.Err { error: "Email inválido" };
+        }
+        let user = db.users.insert(User {
+            id: Uuid.generate(),
+            name: name,
+            email: email,
+            role: Role.Member,
+            createdAt: now(),
+        });
+        Result.Ok { value: user }
+    }
+
+    rpc list() -> User[] {
+        db.users.all()
+    }
+
+    stream watchUsers() -> User {
+        while true {
+            db.users.subscribe()
+        }
+    }
+}
+```
+
+---
+
+## 5. Frontend: Componentes UI Reactivos (`component`)
+
+Link permite definir componentes de interfaz de usuario de forma declarativa y reactiva:
+
+```link
+component UserCard(user: User, onSelect: fn(Uuid) -> Void) {
+    view {
+        <div class="user-card" onClick={() => onSelect(user.id)}>
+            <h3>{user.name}</h3>
+            <p>{user.email}</p>
+            <span class={"badge " + user.role}>{user.role}</span>
+        </div>
+    }
+}
+
+component UserDashboard with Dom {
+    state users: User[] = []
+    state loading: Bool = true
+    state errorMsg?: String?
+
+    onMount {
+        let res = await UserService.list();
+        users = res;
+        loading = false;
+    }
+
+    view {
+        <div class="dashboard">
+            <h1>{"Gestión de Usuarios"}</h1>
+            if loading {
+                <p>{"Cargando usuarios..."}</p>
+            } else {
+                <div class="grid">
+                    for user in users {
+                        <UserCard user={user} onSelect={(id) => log(id)} />
+                    }
+                </div>
+            }
+        </div>
+    }
+}
+```
+
+---
+
+## 6. Primitivas Nativas para Agentes de IA (`agent` & MCP)
+
+Link introduce bloques de primera clase para declarar herramientas y capacidades de agentes inteligentes:
+
+```link
+agent SearchUsersTool {
+    description: "Busca usuarios por nombre o correo electrónico en la base de datos"
+    input: {
+        query: String,
+        limit?: Int,
+    }
+    output: User[]
+
+    execute {
+        let max = limit ?? 10;
+        db.users.filter(u => u.name.contains(query) || u.email.contains(query)).take(max)
+    }
+}
+```
+
+El compilador `linkc` compila automáticamente estos bloques en:
+1. Herramientas nativas de **Model Context Protocol (MCP)** expuestas vía stdio o SSE (`linkc mcp`).
+2. Definiciones JSON-Schema compatibles con OpenAI Tools y Anthropic Tool Calling.
+
+---
+
+## 7. Pipeline del Compilador y Targets de Emisión
+
+1. **`linkc build`**:
+   * Genera `gen/contracts.d.ts` (Contratos TypeScript).
+   * Genera `gen/client.ts` (Cliente RPC tipado con manejo de errores).
+   * Genera `gen/components/` (Componentes TSX para React / Solid).
+   * Genera `gen/server.ts` (Servidor HTTP con enrutador Hono/Fastify y adaptadores DB).
+   * Genera `gen/openapi.json` (Especificación OpenAPI 3.1).
+   * Genera `gen/mcp.json` (Catálogo de herramientas MCP).
+2. **`linkc check`**:
+   * Type-checking bidireccional + verificación exhaustiva de capacidades en < 50ms.
+3. **`linkc dev`**:
+   * Servidor de desarrollo con Hot Module Replacement (HMR) full-stack.
