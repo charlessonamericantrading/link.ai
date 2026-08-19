@@ -107,6 +107,13 @@ impl Parser {
                 self.advance();
                 Ok(name)
             }
+            TokenKind::Agent => { self.advance(); Ok("agent".to_string()) }
+            TokenKind::Component => { self.advance(); Ok("component".to_string()) }
+            TokenKind::State => { self.advance(); Ok("state".to_string()) }
+            TokenKind::View => { self.advance(); Ok("view".to_string()) }
+            TokenKind::OnMount => { self.advance(); Ok("onMount".to_string()) }
+            TokenKind::Capability => { self.advance(); Ok("capability".to_string()) }
+            TokenKind::With => { self.advance(); Ok("with".to_string()) }
             other => Err(self.error(format!("se esperaba un identificador, se encontró {other:?}"))),
         }
     }

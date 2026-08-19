@@ -1,0 +1,30 @@
+{
+  "name": "vite-plugin-link",
+  "version": "0.2.0",
+  "description": "Plugin oficial de Vite para el lenguaje isomórfico Link.ai (.link)",
+  "main": "dist/index.js",
+  "module": "dist/index.mjs",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "vite-plugin",
+    "link",
+    "link.ai",
+    "isomorphic",
+    "react",
+    "fullstack"
+  ],
+  "author": "Link.ai Contributors",
+  "license": "MIT",
+  "peerDependencies": {
+    "vite": "^4.0.0 || ^5.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.0.0",
+    "vite": "^5.0.0"
+  }
+}

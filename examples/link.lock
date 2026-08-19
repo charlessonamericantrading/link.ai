@@ -1,9 +1,9 @@
 {
   "version": 1,
   "entries": {
-    "users.link": {
-      "path": "users.link",
-      "hash": "1d9e11ebc58b00b497b620ead2a3ed3b9b7c97117722574ab7a4ba317c89e675"
+    "ai_crm_showcase.link": {
+      "path": "ai_crm_showcase.link",
+      "hash": "89a906ad1634cfb1d800f02979ef701ad11737faf70ec738c15db893f6f2d1d0"
     }
   },
   "git_dependencies": {}

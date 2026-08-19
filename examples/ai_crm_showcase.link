@@ -1,0 +1,202 @@
+// Link.ai v0.2 — Enterprise AI CRM & Sales Pipeline Showcase
+// Arquitectura completa: Modelos de Datos, Base de Datos Tipada, Servicios RPC con Streaming SSE, Agente IA MCP y Componentes React UI.
+
+type Lead = {
+    id: Int,
+    name: String,
+    company: String,
+    email: String,
+    value: Float,
+    status: LeadStatus,
+    score: Int,
+    createdAt: Timestamp,
+}
+
+enum LeadStatus {
+    New,
+    Contacted,
+    Qualified,
+    Proposal,
+    Won,
+    Lost,
+}
+
+type Activity = {
+    id: Int,
+    leadId: Int,
+    action: String,
+    performedBy: String,
+    createdAt: Timestamp,
+}
+
+type Deal = {
+    id: Int,
+    title: String,
+    amount: Float,
+    leadId: Int,
+    createdAt: Timestamp,
+}
+
+db {
+    leads: Lead[],
+    activities: Activity[],
+    deals: Deal[],
+}
+
+// ---- BACKEND: Servicio RPC para Gestión Comercial ----
+service CrmService with Db {
+    rpc listLeads() -> Lead[] {
+        db.leads.all()
+    }
+
+    rpc getLead(id: Int) -> Lead? {
+        db.leads.find(id)
+    }
+
+    rpc createLead(name: String, company: String, email: String, value: Float) -> Lead {
+        db.leads.insert(Lead {
+            id: 0,
+            name: name,
+            company: company,
+            email: email,
+            value: value,
+            status: LeadStatus.New {},
+            score: 50,
+            createdAt: now(),
+        })
+    }
+
+    rpc updateStatus(id: Int, status: LeadStatus) -> Lead {
+        db.leads.applyPatch(id, Lead {
+            id: id,
+            name: "",
+            company: "",
+            email: "",
+            value: 0.0,
+            status: status,
+            score: 0,
+            createdAt: now(),
+        })
+    }
+
+    rpc logActivity(leadId: Int, action: String, agentName: String) -> Activity {
+        db.activities.insert(Activity {
+            id: 0,
+            leadId: leadId,
+            action: action,
+            performedBy: agentName,
+            createdAt: now(),
+        })
+    }
+
+    // Streaming en tiempo real vía Server-Sent Events (SSE)
+    stream watchLeads() -> Lead {
+        db.leads.all()
+    }
+}
+
+// ---- AI AGENT TOOL: Calificador y Recomendador de Ventas para LLMs / MCP ----
+agent SmartLeadScorer {
+    description: "Analiza el perfil de un prospecto comercial, calcula su probabilidad de cierre y genera recomendaciones de venta"
+    input: {
+        company: String,
+        dealValue: Float,
+        industry?: String,
+        notes?: String,
+    }
+    output: String
+    execute {
+        let allLeads = db.leads.all();
+        let totalRevenue = allLeads.length().toFloat() * dealValue;
+        "Oportunidad evaluada para " + company + ". Valor proyectado: " + totalRevenue.toString()
+    }
+}
+
+// ---- FRONTEND: Tarjeta de Prospecto (React TSX) ----
+component LeadCard(lead: Lead, onPromote: (Int) -> Void) {
+    view {
+        <div class="p-4 bg-white rounded-xl border border-gray-100 shadow-sm hover:shadow-md transition mb-3">
+            <div class="flex justify-between items-start">
+                <div>
+                    <h4 class="font-bold text-gray-900">{lead.name}</h4>
+                    <p class="text-xs text-gray-500">{lead.company}{" • "}{lead.email}</p>
+                </div>
+                <span class="text-xs font-semibold px-2 py-1 bg-emerald-50 text-emerald-700 rounded-full">
+                    {"Score: "}{lead.score}{"/100"}
+                </span>
+            </div>
+
+            <div class="mt-4 flex justify-between items-center">
+                <span class="text-sm font-extrabold text-indigo-600">
+                    {"$"}{lead.value}
+                </span>
+                <button
+                    onClick={|_: String| { onPromote(lead.id); }}
+                    class="text-xs bg-slate-100 hover:bg-indigo-600 hover:text-white text-gray-700 font-medium px-3 py-1.5 rounded-lg transition"
+                >
+                    {"Avanzar Etapa"}
+                </button>
+            </div>
+        </div>
+    }
+}
+
+// ---- FRONTEND: Tablero Comercial Completo con Dom ----
+component CrmDashboard with Dom {
+    state leads: Lead[] = []
+    state newName: String = ""
+    state newCompany: String = ""
+    state newEmail: String = ""
+    state newValue: Float = 5000.0
+    state loading: Bool = true
+
+    onMount {
+        leads = CrmService.listLeads();
+        loading = false;
+    }
+
+    view {
+        <div class="max-w-7xl mx-auto p-8 font-sans">
+            <header class="flex justify-between items-center mb-8 border-b pb-4">
+                <div>
+                    <h1 class="text-3xl font-black text-gray-900">
+                        {"AI Pipeline CRM"}
+                    </h1>
+                    <p class="text-gray-500 text-sm mt-1">
+                        {"Plataforma Isomórfica impulsada por Link.ai v0.2"}
+                    </p>
+                </div>
+                <div class="flex items-center space-x-3">
+                    <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700">
+                        {"MCP Agent: Conectado"}
+                    </span>
+                </div>
+            </header>
+
+            <div class="grid grid-cols-1 lg:grid-cols-4 gap-6 mb-8">
+                <div class="bg-indigo-50/50 border border-indigo-100 p-5 rounded-2xl">
+                    <span class="text-xs text-indigo-600 font-semibold uppercase">{"Total Prospectos"}</span>
+                    <h2 class="text-2xl font-black text-indigo-900 mt-1">{leads.length()}</h2>
+                </div>
+            </div>
+
+            if loading {
+                <div class="text-center py-12 text-gray-400">
+                    {"Cargando prospectos en tiempo real..."}
+                </div>
+            } else {
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                    for item in leads {
+                        <LeadCard
+                            lead={item}
+                            onPromote={|id: Int| {
+                                CrmService.updateStatus(id, LeadStatus.Qualified {});
+                                leads = CrmService.listLeads();
+                            }}
+                        />
+                    }
+                </div>
+            }
+        </div>
+    }
+}
