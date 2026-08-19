@@ -16,6 +16,7 @@ pub enum Template {
     Minimal,
     Nextjs,
     Vite,
+    Agent,
 }
 
 impl Template {
@@ -24,6 +25,7 @@ impl Template {
             "minimal" | "default" => Some(Template::Minimal),
             "next" | "nextjs" => Some(Template::Nextjs),
             "vite" | "react" => Some(Template::Vite),
+            "agent" | "mcp" | "mcp-agent" => Some(Template::Agent),
             _ => None,
         }
     }
@@ -151,6 +153,63 @@ export function App() {{
             files.push(("frontend/package.json".to_string(), pkg));
             files.push(("frontend/src/App.tsx".to_string(), app_tsx));
         }
+        Template::Agent => {
+            let agent_link = format!(
+                r#"// {name} — Link.ai Native MCP Agent Microservice
+
+type TaskItem = {{
+    id: Int,
+    title: String,
+    done: Bool,
+    priority: Int,
+}}
+
+db {{
+    tasks: TaskItem[],
+}}
+
+service TaskService with Db {{
+    rpc list() -> TaskItem[] {{
+        db.tasks.all()
+    }}
+
+    rpc create(title: String, priority: Int) -> TaskItem {{
+        db.tasks.insert(TaskItem {{
+            id: 0,
+            title: title,
+            done: false,
+            priority: priority,
+        }})
+    }}
+}}
+
+agent SmartTaskPrioritizer {{
+    description: "Analiza la lista de tareas pendientes y recomienda el orden de ejecución óptimo"
+    input: {{
+        maxTasks?: Int,
+    }}
+    output: String
+    execute {{
+        let all = db.tasks.all();
+        "Total de tareas analizadas: " + all.length().toString()
+    }}
+}}
+"#
+            );
+            let mcp_config = format!(
+                r#"{{
+  "mcpServers": {{
+    "{name}": {{
+      "command": "linkc",
+      "args": ["mcp"]
+    }}
+  }}
+}}
+"#
+            );
+            files[0].1 = agent_link;
+            files.push(("mcp-config.json".to_string(), mcp_config));
+        }
     }
 
     files
@@ -230,6 +289,19 @@ mod tests {
         assert!(
             crate::checker::Checker::check_program(&program).is_ok(),
             "la plantilla de main.link debería tipar limpio"
+        );
+    }
+
+    #[test]
+    fn agent_template_creates_mcp_config_and_type_checks() {
+        let files = project_files("ai-bot", Template::Agent);
+        assert!(files.iter().any(|(r, _)| r == "mcp-config.json"));
+        let main_link = &files.iter().find(|(rel, _)| rel == "main.link").unwrap().1;
+        let tokens = tokenize(main_link).unwrap_or_else(|e| panic!("{e}"));
+        let program = parse(tokens).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            crate::checker::Checker::check_program(&program).is_ok(),
+            "la plantilla de agent main.link debería tipar limpio"
         );
     }
 }

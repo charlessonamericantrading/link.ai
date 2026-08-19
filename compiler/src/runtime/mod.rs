@@ -1060,15 +1060,22 @@ fn call_method(
         Value::Int(n) => match method {
             "toFloat" => Ok(Value::Float(n as f64)),
             "toInt64" => Ok(Value::Int64(n)),
+            "toString" => Ok(Value::Str(n.to_string())),
             other => Err(err(format!("método desconocido sobre Int: '{other}'"))),
         },
         Value::Int64(n) => match method {
             "toInt" => Ok(Value::Int(n)),
+            "toString" => Ok(Value::Str(n.to_string())),
             other => Err(err(format!("método desconocido sobre Int64: '{other}'"))),
         },
         Value::Float(n) => match method {
             "toInt" => Ok(Value::Int(n as i64)), // trunca hacia cero, no redondea (GRAMMAR.md §3.8)
+            "toString" => Ok(Value::Str(n.to_string())),
             other => Err(err(format!("método desconocido sobre Float: '{other}'"))),
+        },
+        Value::Bool(b) => match method {
+            "toString" => Ok(Value::Str(b.to_string())),
+            other => Err(err(format!("método desconocido sobre Bool: '{other}'"))),
         },
         Value::Str(s) => match method {
             // chars().count(), no .len(): .len() cuenta bytes UTF-8, no

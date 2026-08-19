@@ -1,90 +1,94 @@
 {
-  "Link Service": {
-    "prefix": "service",
+  "Component UI": {
+    "prefix": "component",
     "body": [
-      "service ${1:ServiceName} {",
-      "    rpc ${2:get}(id: Int) -> ${3:Type}? {",
-      "        ${0:null}",
+      "component ${1:MyComponent}(${2:props}) with ${3:Dom} {",
+      "    state ${4:items}: ${5:String[]} = []",
+      "",
+      "    onMount {",
+      "        ${6:// Inicialización}",
+      "    }",
+      "",
+      "    view {",
+      "        <div class=\"${7:container}\">",
+      "            <h1>{\"${8:Título}\"}</h1>",
+      "            $0",
+      "        </div>",
       "    }",
       "}"
     ],
-    "description": "Declara un servicio RPC en Link"
+    "description": "Crea un componente UI reactivo Link.ai con estado y vista JSX"
   },
-  "Link RPC": {
-    "prefix": "rpc",
+  "Service with Capability": {
+    "prefix": "service",
     "body": [
-      "rpc ${1:methodName}(${2:param}: ${3:Type}) -> ${4:ReturnType} {",
-      "    ${0}",
+      "service ${1:ItemService} with ${2:Db} {",
+      "    rpc list() -> ${3:Item}[] {",
+      "        db.${4:items}.all()",
+      "    }",
+      "",
+      "    rpc getById(id: Int) -> ${3:Item}? {",
+      "        db.${4:items}.find(id)",
+      "    }",
+      "",
+      "    rpc create(input: ${5:NewItem}) -> ${3:Item} {",
+      "        db.${4:items}.insert(${3:Item} {",
+      "            id: 0,",
+      "            $0",
+      "            createdAt: now(),",
+      "        })",
+      "    }",
       "}"
     ],
-    "description": "Declara un método RPC"
+    "description": "Crea un servicio backend RPC con capacidad Db"
   },
-  "Link Authenticated RPC": {
-    "prefix": "rpc-auth",
+  "AI Agent Tool (MCP)": {
+    "prefix": "agent",
     "body": [
-      "@authenticated",
-      "rpc ${1:methodName}(${2:param}: ${3:Type}) -> ${4:ReturnType} {",
-      "    ${0}",
+      "agent ${1:MyAssistant} {",
+      "    description: \"${2:Describe con precisión lo que hace esta herramienta para el LLM}\"",
+      "    input: {",
+      "        ${3:query}: ${4:String},",
+      "    }",
+      "    output: ${5:String}",
+      "    execute {",
+      "        $0",
+      "        \"Resultado\"",
+      "    }",
       "}"
     ],
-    "description": "Declara un método RPC autenticado"
+    "description": "Crea una herramienta para agentes de IA compatible con MCP"
   },
-  "Link Requires Role RPC": {
-    "prefix": "rpc-requires",
-    "body": [
-      "@requires(${1:Role}.${2:Admin})",
-      "rpc ${1:methodName}(${2:param}: ${3:Type}) -> ${4:ReturnType} {",
-      "    ${0}",
-      "}"
-    ],
-    "description": "Declara un método RPC con control de acceso RBAC por rol"
-  },
-  "Link Stream": {
-    "prefix": "stream",
-    "body": [
-      "stream ${1:feed}() -> ${2:Type}[] {",
-      "    db.${3:collection}.all()",
-      "}"
-    ],
-    "description": "Declara un endpoint de stream en tiempo real (SSE)"
-  },
-  "Link Type Struct": {
+  "Type Definition": {
     "prefix": "type",
     "body": [
-      "type ${1:TypeName} = {",
+      "type ${1:Model} = {",
       "    id: Int,",
-      "    ${2:name}: ${3:String},",
+      "    ${2:name}: String,",
+      "    createdAt: Timestamp,",
       "}"
     ],
-    "description": "Declara un struct o tipo de datos en Link"
+    "description": "Define un modelo de datos estructurado"
   },
-  "Link Enum": {
+  "Enum Definition": {
     "prefix": "enum",
     "body": [
-      "enum ${1:Role} {",
-      "    ${2:Admin},",
-      "    ${3:Member},",
+      "enum ${1:Status} {",
+      "    ${2:Pending},",
+      "    ${3:Active},",
+      "    ${4:Completed},",
       "}"
     ],
-    "description": "Declara un enum en Link"
+    "description": "Define un enum simple o ADT"
   },
-  "Link Database": {
-    "prefix": "db",
-    "body": [
-      "db {",
-      "    ${1:users}: ${2:User}[],",
-      "}"
-    ],
-    "description": "Declara las colecciones de base de datos tipadas en Link"
-  },
-  "Link Test": {
+  "Test Block": {
     "prefix": "test",
     "body": [
-      "test \"${1:should perform expected behavior}\" {",
-      "    let ${2:val} = ${3:123};",
-      "    assert(${4:val == 123});",
+      "test \"${1:descripción del test}\" {",
+      "    let res = ${2:Service}.${3:method}();",
+      "    assert(${4:res != null});",
       "}"
     ],
-    "description": "Declara un test de comportamiento integrado"
+    "description": "Crea un test de comportamiento integrado"
   }
 }

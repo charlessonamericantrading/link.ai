@@ -1,0 +1,36 @@
+{
+  "name": "linkc",
+  "version": "0.2.0",
+  "description": "CLI oficial del lenguaje full-stack isomórfico y AI-native Link.ai",
+  "main": "bin/linkc.js",
+  "bin": {
+    "linkc": "bin/linkc.js",
+    "link": "bin/linkc.js"
+  },
+  "scripts": {
+    "test": "cargo test --manifest-path compiler/Cargo.toml",
+    "build:compiler": "cargo build --release --manifest-path compiler/Cargo.toml"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/charlessonamericantrading/link.ai.git"
+  },
+  "keywords": [
+    "link",
+    "linkc",
+    "programming-language",
+    "isomorphic",
+    "fullstack",
+    "ai-native",
+    "mcp",
+    "react",
+    "rpc",
+    "typescript"
+  ],
+  "author": "Link.ai Contributors",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/charlessonamericantrading/link.ai/issues"
+  },
+  "homepage": "https://github.com/charlessonamericantrading/link.ai#readme"
+}

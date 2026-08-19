@@ -1,61 +1,68 @@
 {
-  "name": "c-script-vscode",
-  "displayName": "c-script",
-  "description": "Soporte oficial del lenguaje c-script: sintaxis y LSP End-to-End Type Safety con TypeScript",
-  "version": "1.0.0",
+  "name": "link-ai-vscode",
+  "displayName": "Link.ai",
+  "description": "Soporte oficial del lenguaje Link.ai: sintaxis, componentes UI, agentes MCP y LSP de alta precisión",
+  "version": "1.1.0",
   "publisher": "link-lang",
   "engines": {
     "vscode": "^1.75.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Snippets",
+    "Linters"
   ],
   "main": "./out/extension.js",
   "activationEvents": [
-    "onLanguage:c-script"
+    "onLanguage:link"
   ],
   "contributes": {
     "languages": [
       {
-        "id": "c-script",
-        "aliases": ["c-script", "link", "Link"],
+        "id": "link",
+        "aliases": ["Link", "link", "Link.ai"],
         "extensions": [".link"],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
       {
-        "language": "c-script",
+        "language": "link",
         "scopeName": "source.link",
-        "path": "./syntaxes/c-script.tmLanguage.json"
+        "path": "./syntaxes/link.tmLanguage.json"
       }
     ],
     "snippets": [
       {
-        "language": "c-script",
+        "language": "link",
         "path": "./snippets/link.json"
       }
     ],
     "commands": [
       {
-        "command": "c-script.runTests",
-        "title": "Link: Run Behavioral Tests",
-        "category": "Link"
+        "command": "link.runTests",
+        "title": "Link.ai: Ejecutar Pruebas",
+        "category": "Link.ai"
       },
       {
-        "command": "c-script.build",
-        "title": "Link: Build TypeScript Contract",
-        "category": "Link"
+        "command": "link.build",
+        "title": "Link.ai: Compilar Artefactos (TS, React, MCP, Zod)",
+        "category": "Link.ai"
+      },
+      {
+        "command": "link.mcp",
+        "title": "Link.ai: Iniciar Servidor MCP",
+        "category": "Link.ai"
       }
     ],
     "configuration": {
       "type": "object",
-      "title": "Link Configuration",
+      "title": "Configuración de Link.ai",
       "properties": {
-        "c-script.compilerPath": {
+        "link.compilerPath": {
           "type": "string",
           "default": "linkc",
-          "description": "Path al binario de linkc / c-script"
+          "description": "Ruta o comando al binario de linkc"
         }
       }
     }

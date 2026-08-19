@@ -2470,11 +2470,10 @@ impl Checker {
                 self.expect_no_args(args, "toFloat")?;
                 Some(Type::Float)
             }
-            // Ambas direcciones son exactas (mismo rango i64), nunca lossy
-            // -- a diferencia de toFloat/toInt entre Int y Float. Es la
-            // ÚNICA forma de obtener un Int64 desde código fuente en v0: un
-            // literal entero siempre sintetiza Type::Int (Expr::Int arriba),
-            // nunca Type::Int64 directamente (GRAMMAR.md §3.30).
+            (Type::Int, "toString") => {
+                self.expect_no_args(args, "toString")?;
+                Some(Type::String)
+            }
             (Type::Int, "toInt64") => {
                 self.expect_no_args(args, "toInt64")?;
                 Some(Type::Int64)
@@ -2483,9 +2482,21 @@ impl Checker {
                 self.expect_no_args(args, "toInt")?;
                 Some(Type::Int)
             }
+            (Type::Int64, "toString") => {
+                self.expect_no_args(args, "toString")?;
+                Some(Type::String)
+            }
             (Type::Float, "toInt") => {
                 self.expect_no_args(args, "toInt")?;
                 Some(Type::Int)
+            }
+            (Type::Float, "toString") => {
+                self.expect_no_args(args, "toString")?;
+                Some(Type::String)
+            }
+            (Type::Bool, "toString") => {
+                self.expect_no_args(args, "toString")?;
+                Some(Type::String)
             }
             (Type::String, "length") => {
                 self.expect_no_args(args, "length")?;

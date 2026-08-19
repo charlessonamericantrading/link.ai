@@ -9,7 +9,7 @@ import {
 let client: LanguageClient;
 
 export function activate(context: ExtensionContext) {
-  const command = workspace.getConfiguration('c-script').get<string>('compilerPath') || 'linkc';
+  const command = workspace.getConfiguration('link').get<string>('compilerPath') || 'linkc';
 
   const serverOptions: ServerOptions = {
     run: { command, args: ['lsp'] },
@@ -17,15 +17,15 @@ export function activate(context: ExtensionContext) {
   };
 
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: 'file', language: 'c-script' }],
+    documentSelector: [{ scheme: 'file', language: 'link' }],
     synchronize: {
       fileEvents: workspace.createFileSystemWatcher('**/*.link'),
     },
   };
 
   client = new LanguageClient(
-    'cScriptLsp',
-    'c-script Language Server',
+    'linkAiLsp',
+    'Link.ai Language Server',
     serverOptions,
     clientOptions
   );
@@ -33,25 +33,30 @@ export function activate(context: ExtensionContext) {
   client.start();
 
   context.subscriptions.push(
-    commands.registerCommand('c-script.runTests', () => {
+    commands.registerCommand('link.runTests', () => {
       const activeDoc = window.activeTextEditor?.document;
       if (!activeDoc || !activeDoc.fileName.endsWith('.link')) {
         window.showWarningMessage('Abre un archivo .link para ejecutar sus pruebas.');
         return;
       }
-      const terminal = window.createTerminal('Link Tests');
+      const terminal = window.createTerminal('Link.ai Tests');
       terminal.show();
       terminal.sendText(`${command} test "${activeDoc.fileName}"`);
     }),
-    commands.registerCommand('c-script.build', () => {
+    commands.registerCommand('link.build', () => {
       const activeDoc = window.activeTextEditor?.document;
       if (!activeDoc || !activeDoc.fileName.endsWith('.link')) {
-        window.showWarningMessage('Abre un archivo .link para generar el contrato.');
+        window.showWarningMessage('Abre un archivo .link para compilar los artefactos.');
         return;
       }
-      const terminal = window.createTerminal('Link Build');
+      const terminal = window.createTerminal('Link.ai Build');
       terminal.show();
-      terminal.sendText(`${command} build "${activeDoc.fileName}" ./gen`);
+      terminal.sendText(`${command} build "${activeDoc.fileName}" ./dist`);
+    }),
+    commands.registerCommand('link.mcp', () => {
+      const terminal = window.createTerminal('Link.ai MCP Server');
+      terminal.show();
+      terminal.sendText(`${command} mcp`);
     })
   );
 }
