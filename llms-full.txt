@@ -1,205 +1,289 @@
-# c-script (Link Language) — Complete LLM Specification & Developer Reference
+# Link.ai (`.link`) — Complete LLM Specification & Developer Reference (v0.2)
 
-This document is optimized for LLMs (Grok, Claude, GPT, DeepSeek) and developers using AI assistants like Cursor or Windsurf.
+This document is optimized for Large Language Models (Claude, GPT, Grok, DeepSeek, Gemini) and AI-assisted editors (Cursor, Windsurf, Antigravity, Copilot).
 
 ---
 
-## 1. Syntax & Grammar Overview
+## 1. Vision & Core Philosophy
 
-### File Extension and Binaries
+**Link.ai** is a statically typed, isomorphic programming language designed to unify:
+1. **Data Models & Types**: Single source of truth with bidirectional structural type inference.
+2. **Backend Services & DB**: Embedded SQLite/Postgres with type-safe schema and SSE streaming.
+3. **Capabilities & Effect Isolation (`with`)**: Strict compile-time capability checks (`Db`, `Fs`, `Net`, `Dom`).
+4. **Native AI Agent Blocks (`agent`)**: Model Context Protocol (MCP) tool definitions and JSON Schema emission.
+5. **Frontend UI Components (`component`)**: Reactive UI compiled directly to React / Solid TSX with `useState` and `useEffect`.
+
+**Motto:** *"One single language. One type system. Zero sync mismatch. Engineered for AI Agents and Humans."*
+
+---
+
+## 2. Syntax & Grammar Reference
+
+### File Extension & Binaries
 - Source files: `.link`
-- CLI binary: `linkc` (also available via `npx link-lang`)
+- CLI binary: `linkc`
 
-### Types and Primitives
-| c-script Type | TypeScript Type | JSON Wire Format | Notes |
+### Type System & Wire Mapping
+| Link.ai Type | TypeScript Type | JSON Wire Format | Description |
 |---|---|---|---|
-| `Int` | `number` | integer number | 32-bit signed |
-| `Float` | `number` | float number | 64-bit IEEE 754 |
-| `Int64` | `string` | string | Safe 64-bit integer without precision loss |
-| `String` | `string` | string | UTF-8 |
-| `Bool` | `boolean` | boolean | `true` or `false` |
-| `Timestamp` | `string` | ISO-8601 string | Millisecond UTC timestamp (`now()`) |
-| `Void` | `void` | `null` / empty | Return type of non-returning RPCs |
-| `T[]` | `T[]` | JSON array | List/Array of items |
-| `Map<K, V>` | `Record<K, V>` | JSON object | Key-value map |
-| `(A, B)` | `[A, B]` | JSON tuple array | Heterogeneous tuple |
-| `T?` | `T \| null` | `null` or value | Nullable type |
-| `field?: T` | `field?: T` | key omitted | Optional object property |
+| `Int` | `number` | `123` | 32-bit signed integer |
+| `Int64` | `string` | `"9223372036854775807"` | 64-bit signed integer without precision loss |
+| `Float` | `number` | `123.45` | 64-bit IEEE 754 float |
+| `String` | `string` | `"hello"` | UTF-8 text string |
+| `Bool` | `boolean` | `true` / `false` | Boolean value |
+| `Timestamp` | `string` | `"2026-08-19T10:00:00Z"` | ISO-8601 UTC timestamp (`now()`) |
+| `Uuid` | `string` | `"123e4567-e89b-12d3-a456-426614174000"` | RFC 4122 UUID |
+| `Void` | `void` | `null` | Unit return type |
+| `T[]` | `T[]` | `[...]` | Homogeneous list |
+| `Map<K, V>` | `Record<K, V>` | `{...}` | Key-value mapping |
+| `(A, B)` | `[A, B]` | `[a, b]` | Fixed-length tuple |
+| `T?` | `T \| null` | `value` or `null` | Nullable/Optional type |
+| `field?: T` | `field?: T` | optional key | Optional struct field |
+| `Result<T, E>` | `{ value: T } \| { error: E }` | JSON object | ADT for recoverable errors |
 
-### Type Definitions & Enums
-```rust
-// Struct
+### Type Declarations & Enums
+```link
+// Struct definition
 type User = {
-  id: Int,
-  name: String,
-  email: String,
-  role: Role,
-  createdAt: Timestamp,
-  avatar?: String,
+    id: Int,
+    name: String,
+    email: String,
+    role: Role,
+    bio?: String,
+    createdAt: Timestamp,
 }
 
-// Simple Enum -> TypeScript String Union ("Admin" | "Member" | "Guest")
+// Simple Enum -> TypeScript String Union
 enum Role {
-  Admin,
-  Member,
-  Guest,
+    Admin,
+    Member,
+    Guest,
 }
 
-// Discriminated / Tagged Union (ADT)
-enum ApiResult<T, E> {
-  Ok { data: T },
-  Err { code: Int, error: E },
+// Algebraic Data Type (Tagged / Discriminated Union)
+enum ValidationError {
+    InvalidEmail { field: String },
+    TooShort { field: String, min: Int },
 }
-```
-
-### Functions & Closures
-```rust
-// Internal helper function (not exposed as RPC)
-fn calculateDiscount(total: Float, vip: Bool) -> Float {
-  if vip {
-    total * 0.8
-  } else {
-    total
-  }
-}
-
-// Inline closure
-let isEven = |n: Int| -> Bool { n % 2 == 0 };
 ```
 
 ---
 
-## 2. Services, RPCs, and Streaming
+## 3. Capabilities & Effect System (`capability` / `with`)
 
-Services define public API endpoints. Each method in a `service` is automatically exposed as an HTTP POST RPC and mapped to TypeScript client methods.
+Capabilities explicitly govern which system effects a block is permitted to execute:
 
-```rust
-service Products {
-  // RPC with default parameter value
-  rpc list(limit: Int = 50) -> Product[] {
-    db.products.all()
-  }
+```link
+// Built-in system capabilities: Db, Fs, Net, Dom, Env
 
-  rpc get(id: Int) -> Product? {
-    db.products.find(id)
-  }
-
-  // Authentication & RBAC Decorators
-  @authenticated
-  rpc create(input: NewProduct) -> Product {
-    db.products.insert(Product {
-      id: 0,
-      title: input.title,
-      price: input.price,
-      createdAt: now(),
-    })
-  }
-
-  @requires(Role.Admin)
-  rpc delete(id: Int) -> Bool {
-    db.products.delete(id)
-  }
-
-  // Real-time Push Stream (Server-Sent Events)
-  stream watch() -> Product {
-    while true {
-      db.products.subscribe()
+// Backend Service with Db access
+service UserService with Db {
+    rpc list() -> User[] {
+        db.users.all()
     }
-  }
+}
+
+// Frontend Component with DOM access
+component UserProfile(user: User) with Dom {
+    view {
+        <div class="profile-card">
+            <h2>{user.name}</h2>
+            <p>{user.email}</p>
+        </div>
+    }
 }
 ```
 
+### Static Isolation Rules
+1. A `component` CANNOT declare or use `with Db` or `with Fs`. The compiler will reject this with a compile-time error.
+2. A `service` executes exclusively on the server/edge runtime.
+3. A `component` compiles to client-side JSX/TSX.
+
 ---
 
-## 3. Database Persistence (`db { ... }`)
+## 4. Backend Services & Embedded Database
 
-Declaring a `db` block configures an embedded SQLite database with schema auto-generation.
-
-```rust
+```link
 db {
-  products: Product[],
-  users: User[],
+    users: User[],
 }
-```
 
-### Database Methods on `db.<collection>`
-- `db.<col>.all() -> T[]`
-- `db.<col>.find(id: Int) -> T?`
-- `db.<col>.insert(item: T) -> T` (Auto-increments `id`)
-- `db.<col>.applyPatch(id: Int, patch: Partial<T>) -> T?`
-- `db.<col>.delete(id: Int) -> Bool`
-- `db.<col>.findWhere(predicate: |item: T| -> Bool) -> T[]`
-- `db.<col>.deleteWhere(predicate: |item: T| -> Bool) -> Int`
-- `db.<col>.subscribe() -> T` (Yields when row is inserted, patched, or deleted)
+service Users with Db {
+    rpc list(limit: Int = 20) -> User[] {
+        db.users.all().take(limit)
+    }
 
----
+    rpc getById(id: Int) -> User? {
+        db.users.find(id)
+    }
 
-## 4. Testing Framework (`test "..." { ... }`)
+    @authenticated
+    rpc create(name: String, email: String) -> User {
+        db.users.insert(User {
+            id: 0,
+            name: name,
+            email: email,
+            role: Role.Member {},
+            createdAt: now(),
+        })
+    }
 
-The built-in test runner provides zero-dependency behavioral assertions and snapshot testing with isolated in-memory databases per test.
+    @requires(Role.Admin)
+    rpc remove(id: Int) -> Bool {
+        db.users.delete(id)
+    }
 
-```rust
-test "inserting and fetching product" {
-  let created = Products.create(NewProduct {
-    title: "Mechanical Keyboard",
-    price: 99.99,
-  });
-  assert(created.id > 0, "id generated");
-
-  let fetched = Products.get(created.id);
-  assert(fetched != null, "product exists");
-  assert(fetched.price == 99.99, "price matches");
-}
-```
-
-Commands:
-- `linkc test backend.link` (Runs behavioral tests)
-- `linkc test backend.link backend.link.snap [--update]` (Contract snapshot diff testing)
-
----
-
-## 5. Generated TypeScript Client Consumption
-
-`linkc build backend.link src/gen` generates:
-- `contract.d.ts`: Exact TypeScript types.
-- `client.ts`: Typed RPC client with async iterables for streams.
-- `validators.ts`: Runtime payload validators.
-- `hooks.ts`: React hooks.
-- `openapi.json`: OpenAPI v3 specification.
-- `zod.ts`: Zod schemas for external tools.
-
-### Example TypeScript Usage:
-```typescript
-import { createClient } from './gen/client';
-import type { Product } from './gen/contract';
-
-const client = createClient({ baseUrl: 'http://localhost:8787' });
-
-// Set Bearer token for @authenticated / @requires endpoints
-client.setToken('session-token-128bit');
-
-// Call RPC
-const products = await client.Products.list({ limit: 10 });
-
-// Listen to Realtime SSE Stream
-for await (const product of client.Products.watch({})) {
-  console.log("Realtime product change:", product);
+    // Real-time Server-Sent Events (SSE) streaming
+    stream watchAll() -> User {
+        db.users.all()
+    }
 }
 ```
 
 ---
 
-## 6. CLI Toolchain Summary
+## 5. Native AI Agent Blocks (`agent`) & MCP
 
-| Subcommand | Syntax | Description |
-|---|---|---|
-| `build` | `linkc build <file.link> <outdir>` | Generates TS contracts, client, validators, and OpenAPI |
-| `test` | `linkc test <file.link>` | Executes integrated behavioral test runner |
-| `serve` | `linkc serve <file.link> [port]` | Starts HTTP API server with embedded SQLite |
-| `dev` | `linkc dev <file.link> <outdir> [port]` | Interactive watch mode with auto-rebuild & server restart |
-| `new` | `linkc new <name>` | Scaffolds a new c-script project |
-| `fmt` | `linkc fmt <file.link> [--check]` | Formats source code according to canonical style |
-| `lint` | `linkc lint <file.link> [--fix]` | Analyzes code quality and unused variables |
-| `doc` | `linkc doc <file.link> [outdir]` | Generates interactive HTML documentation |
-| `docker`| `linkc docker <file.link> [outdir]`| Generates production multi-stage Dockerfile and compose |
-| `lsp` | `linkc lsp` | Starts Language Server Protocol over stdio for VS Code / Cursor |
+Link.ai includes first-class syntax for defining tools exposed to AI Agents via the Model Context Protocol (MCP):
+
+```link
+agent TaskAssistant {
+    description: "Analyzes user tasks and recommends high-priority items"
+    input: {
+        maxCount?: Int,
+        category?: String,
+    }
+    output: String
+    execute {
+        let items = db.tasks.all();
+        "Found " + items.length().toString() + " tasks ready for prioritization."
+    }
+}
+```
+
+When compiled with `linkc build`, this generates `mcp.json` containing standardized JSON Schemas.
+When running `linkc mcp`, the compiler runs an interactive stdio JSON-RPC MCP server.
+
+---
+
+## 6. Frontend UI Components (`component`)
+
+```link
+component TaskItem(task: Task, onToggle: (Int, Bool) -> Void, onDelete: (Int) -> Void) {
+    view {
+        <div class="flex items-center justify-between p-3 bg-white rounded-lg shadow-sm border mb-2">
+            <div class="flex items-center space-x-3">
+                <input
+                    type="checkbox"
+                    checked={task.completed}
+                    onChange={|_: Bool| { onToggle(task.id, !task.completed); }}
+                    class="h-4 w-4 text-blue-600 rounded"
+                />
+                <span class={if task.completed { "line-through text-gray-400" } else { "text-gray-800" }}>
+                    {task.title}
+                </span>
+            </div>
+            <button
+                onClick={|_: String| { onDelete(task.id); }}
+                class="text-red-500 hover:text-red-700 text-sm font-medium"
+            >
+                {"Delete"}
+            </button>
+        </div>
+    }
+}
+
+component TaskApp with Dom {
+    state tasks: Task[] = []
+    state newTitle: String = ""
+    state loading: Bool = true
+
+    onMount {
+        tasks = TaskService.list();
+        loading = false;
+    }
+
+    view {
+        <div class="max-w-md mx-auto mt-10 p-6 bg-slate-50 rounded-2xl shadow-lg">
+            <h1 class="text-2xl font-bold text-gray-900 mb-4">
+                {"Link.ai Tasks"}
+            </h1>
+            
+            <div class="flex gap-2 mb-6">
+                <input
+                    type="text"
+                    placeholder="What needs to be done?"
+                    value={newTitle}
+                    onChange={|e: String| { newTitle = e; }}
+                    class="flex-1 px-4 py-2 rounded-lg border"
+                />
+                <button
+                    onClick={|_: String| {
+                        let created = TaskService.create(newTitle);
+                        tasks = TaskService.list();
+                        newTitle = "";
+                    }}
+                    class="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-lg"
+                >
+                    {"Add"}
+                </button>
+            </div>
+
+            if loading {
+                <div class="text-center py-6 text-gray-500">
+                    {"Loading tasks..."}
+                </div>
+            } else {
+                <div class="task-list">
+                    for t in tasks {
+                        <TaskItem
+                            task={t}
+                            onToggle={|id: Int, done: Bool| {
+                                TaskService.toggle(id, done);
+                                tasks = TaskService.list();
+                            }}
+                            onDelete={|id: Int| {
+                                TaskService.remove(id);
+                                tasks = TaskService.list();
+                            }}
+                        />
+                    }
+                </div>
+            }
+        </div>
+    }
+}
+```
+
+---
+
+## 7. CLI Manual & Tooling Reference
+
+```bash
+# Project creation & scaffolding
+linkc new my-app
+
+# Typecheck & build all artifacts (TS, React TSX, Zod, OpenAPI, MCP)
+linkc build app.link gen/dist
+
+# Start backend server with SQLite & SSE
+linkc serve app.link 3000
+
+# Run integrated tests
+linkc test app.link
+
+# Start Model Context Protocol (MCP) server for Cursor / Claude / LLMs
+linkc mcp
+
+# Format source code
+linkc fmt app.link [--check]
+
+# Lint and autofix
+linkc lint app.link [--fix]
+
+# Generate interactive documentation
+linkc doc app.link docs/api
+
+# Generate production Dockerfile & compose
+linkc docker app.link deploy/
+```
