@@ -155,7 +155,22 @@ fn schema_emission_order(program: &Program) -> Vec<usize> {
                 index_of.insert(t.name.clone(), idx);
             }
             Item::Enum(e) => {
-                deps.insert(e.name.clone(), HashSet::new());
+                // Una variante ADT (con campos, ej. `InvalidEmail { field:
+                // String }`) puede referenciar otro `type`/`enum` del
+                // programa igual que un `type` -- mismo riesgo de TDZ que
+                // arregla este topo-sort, solo que ningún ejemplo del repo
+                // lo ejercita todavía porque sus variantes con campos solo
+                // usan primitivos.
+                let mut d = HashSet::new();
+                for v in &e.variants {
+                    if let Some(fields) = &v.fields {
+                        for f in fields {
+                            collect_schema_deps(&f.ty, &declared, &mut d);
+                        }
+                    }
+                }
+                d.remove(&e.name);
+                deps.insert(e.name.clone(), d);
                 index_of.insert(e.name.clone(), idx);
             }
             _ => {}
@@ -204,8 +219,37 @@ pub fn emit_zod_schemas(program: &Program) -> Result<String, String> {
     for idx in schema_emission_order(program) {
         match &program.items[idx] {
             Item::Enum(e) => {
-                let variants: Vec<String> = e.variants.iter().map(|v| format!("\"{}\"", v.name)).collect();
-                out.push_str(&format!("export const {}Schema = z.enum([{}]);\n", e.name, variants.join(", ")));
+                // "Simple" (todas las variantes sin campos, GRAMMAR.md §4 --
+                // mismo criterio que `ts_emit.rs::is_simple_enum`) viaja
+                // como string plano; con al menos una variante CON campos,
+                // como unión discriminada por `type`. Antes de esta ronda
+                // TODO enum se emitía como `z.enum([...])` sin importar
+                // esto -- para uno con campos (`ValidationError` en
+                // `users.link`) eso descartaba los campos por completo:
+                // `z.enum(["InvalidEmail", "TooShort"])` no exige ni valida
+                // `field`/`min`, y ni siquiera coincide con la forma real
+                // que `isValidationError` (validators.ts) espera en el
+                // wire (`{ type: "...", ...campos }`).
+                let all_unit = e.variants.iter().all(|v| v.fields.is_none());
+                if all_unit {
+                    let variants: Vec<String> = e.variants.iter().map(|v| format!("\"{}\"", v.name)).collect();
+                    out.push_str(&format!("export const {}Schema = z.enum([{}]);\n", e.name, variants.join(", ")));
+                } else {
+                    out.push_str(&format!("export const {}Schema = z.discriminatedUnion(\"type\", [\n", e.name));
+                    for v in &e.variants {
+                        let mut parts = vec![format!("type: z.literal(\"{}\")", v.name)];
+                        if let Some(fields) = &v.fields {
+                            for f in fields {
+                                let ty = checker.resolve_type(&f.ty).map_err(|e| e.to_string())?;
+                                let zod_ty = render_zod_type(&ty);
+                                let optional_suffix = if f.optional { ".optional()" } else { "" };
+                                parts.push(format!("{}: {}{}", f.name, zod_ty, optional_suffix));
+                            }
+                        }
+                        out.push_str(&format!("  z.object({{ {} }}),\n", parts.join(", ")));
+                    }
+                    out.push_str("]);\n");
+                }
                 out.push_str(&format!("export type {} = z.infer<typeof {}Schema>;\n\n", e.name, e.name));
             }
             Item::Type(t) => {
@@ -261,6 +305,72 @@ mod tests {
         let tokens = lexer::tokenize(src).unwrap();
         let program = parser::parse(tokens).unwrap();
         emit_zod_schemas(&program).unwrap()
+    }
+
+    /// El caso que motivó este arreglo: un enum con AL MENOS una variante
+    /// con campos (`ValidationError` en `users.link`) se emitía como
+    /// `z.enum(["InvalidEmail", "TooShort"])` -- ni exigía ni validaba
+    /// `field`/`min`, y no coincidía con la forma real
+    /// (`{ type, ...campos }`) que el resto del pipeline ya usa.
+    #[test]
+    fn enum_con_payload_se_emite_como_union_discriminada() {
+        let out = emit(
+            r#"
+enum ValidationError {
+    InvalidEmail { field: String },
+    TooShort { field: String, min: Int },
+}
+"#,
+        );
+        assert!(out.contains("z.discriminatedUnion(\"type\", ["), "{out}");
+        assert!(out.contains("z.object({ type: z.literal(\"InvalidEmail\"), field: z.string() })"), "{out}");
+        assert!(
+            out.contains("z.object({ type: z.literal(\"TooShort\"), field: z.string(), min: z.number().int() })"),
+            "{out}"
+        );
+        assert!(!out.contains("z.enum(["), "un enum con payload no debe caer al string plano: {out}");
+    }
+
+    /// Un enum sin NINGUNA variante con campos sigue viajando como string
+    /// plano -- el arreglo no debe volver todo más pesado sin necesidad.
+    #[test]
+    fn enum_simple_sigue_siendo_string_plano() {
+        let out = emit("enum Role { Admin, Member, Guest }");
+        assert!(out.contains("z.enum([\"Admin\", \"Member\", \"Guest\"]);"), "{out}");
+        assert!(!out.contains("discriminatedUnion"), "{out}");
+    }
+
+    /// Mixto: algunas variantes sin campos, otras con -- TODAS deben ir
+    /// como objeto tageado (una variante sin campos = `{ type: "X" }` nada
+    /// más), no solo las que tienen payload. Mismo criterio que
+    /// `ts_emit.rs`/`ui_emit.rs` para este caso.
+    #[test]
+    fn enum_mixto_tagea_incluso_las_variantes_sin_campos() {
+        let out = emit(
+            r#"
+enum Shape {
+    Circle { radius: Float },
+    Point,
+}
+"#,
+        );
+        assert!(out.contains("z.object({ type: z.literal(\"Point\") })"), "{out}");
+    }
+
+    /// Una variante ADT puede referenciar otro `type`/`enum` del programa
+    /// -- mismo riesgo de orden que ya se arregló para `type`, ahora
+    /// también para enums con campos.
+    #[test]
+    fn variante_con_payload_que_referencia_otro_tipo_se_ordena_correctamente() {
+        let out = emit(
+            r#"
+enum Outer { Wraps { inner: Inner } }
+enum Inner { A, B }
+"#,
+        );
+        let pos_inner = out.find("InnerSchema = z.enum").expect("Inner presente");
+        let pos_outer = out.find("OuterSchema = z.discriminatedUnion").expect("Outer presente");
+        assert!(pos_inner < pos_outer, "{out}");
     }
 
     /// El caso real que rompía `tsc --strict`: un `type` declarado ANTES
