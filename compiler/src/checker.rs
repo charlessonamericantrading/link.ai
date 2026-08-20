@@ -496,6 +496,48 @@ impl Checker {
             }
         }
 
+        // `LlmError` builtin (Bloque C, `infer<T>()` -- ver check_infer_call)
+        // -- inyectado como si fuera un `enum` más del programa, DESPUÉS del
+        // escaneo de arriba y solo si el programa no declaró el suyo
+        // propio: un usuario que ya tenga `enum LlmError { ... }` se queda
+        // con SU definición (la de arriba ya ganó, `contains_key` es
+        // `true`), sin choque ni "duplicado" -- documentado como la regla
+        // de precedencia, no un error silencioso.
+        //
+        // Reusar `EnumDecl`/`Variant`/`Field` tal cual (en vez de una rama
+        // nueva de `Type` hardcodeada) es deliberado: hace que TODA la
+        // maquinaria existente -- exhaustividad de `match`
+        // (`check_exhaustive_enum`), codegen (`ts_emit`/`zod_emit`/
+        // `ui_emit`), LSP -- funcione con `LlmError` gratis, sin un solo
+        // caso especial nuevo en ninguno de esos archivos.
+        if !checker.enums.contains_key("LlmError") {
+            let dummy = Span::new(0, 0, 0, 0);
+            let field = |name: &str, ty: &str| Field {
+                name: name.to_string(),
+                optional: false,
+                ty: TypeExpr::Named(ty.to_string(), vec![], dummy),
+                name_span: dummy,
+            };
+            checker.enums.insert(
+                "LlmError".to_string(),
+                EnumDecl {
+                    name: "LlmError".to_string(),
+                    type_params: vec![],
+                    variants: vec![
+                        Variant {
+                            name: "InvalidOutput".to_string(),
+                            fields: Some(vec![field("details", "String")]),
+                        },
+                        Variant {
+                            name: "ProviderError".to_string(),
+                            fields: Some(vec![field("message", "String")]),
+                        },
+                    ],
+                    span: dummy,
+                },
+            );
+        }
+
         for item in &program.items {
             if let Item::Fn(f) = item {
                 if checker.fns.contains_key(&f.name) {
@@ -1600,6 +1642,18 @@ impl Checker {
             Expr::StructLit { name, variant: Some(v), fields } if name == "Result" => {
                 self.check_result_lit(v, fields, expected, env)
             }
+            // `infer(prompt)` (Bloque C) -- mismo criterio que `Result.Ok{..}`
+            // arriba: sin scrutinee del que sintetizar, necesita el `expected`
+            // ya conocido (acá, `Result<T, LlmError>`) para saber contra qué
+            // struct forzar la salida del modelo. `check_infer_call` valida
+            // la forma exacta de `expected` -- este brazo solo enruta.
+            Expr::Call { callee, args }
+                if matches!(&callee.node, Expr::Ident(n) if n == "infer")
+                    && !env.contains_key("infer")
+                    && !self.fns.contains_key("infer") =>
+            {
+                self.check_infer_call(args, expected, env)
+            }
             // Construcción de un type/enum genérico DECLARADO POR EL USUARIO
             // (GRAMMAR.md §3.6) -- igual que Result, no se puede sintetizar
             // sin contexto (¿de dónde saldrían los argumentos de tipo?),
@@ -1708,6 +1762,46 @@ impl Checker {
             "Err" => self.check_single_field(fields, "error", err_ty, env),
             other => Err(err(format!("Result no tiene variante '{other}' (solo Ok/Err)"))),
         }
+    }
+
+    /// `infer(prompt: String) -> Result<T, LlmError>` (Bloque C).
+    ///
+    /// `LlmError` es un enum BUILTIN (como `Result`/`Patch`/`Map`, GRAMMAR.md
+    /// §3.5) -- `build_symbols` lo inyecta en `self.enums` si el programa no
+    /// declaró el suyo propio (ver ahí mismo). No hay forma de que el
+    /// usuario elija OTRO tipo de error: `infer<T>` siempre produce
+    /// exactamente `Result<T, LlmError>`, igual que `Result.Ok{}`/`Err{}`
+    /// tienen sus dos variantes fijas hardcodeadas acá y no en el AST.
+    ///
+    /// `T` tiene que resolver a un struct: es lo que se convierte en el
+    /// JSON Schema que fuerza la salida estructurada del modelo
+    /// (`mcp_emit.rs::type_expr_to_json_schema` hace exactamente esa
+    /// conversión para las tools de `agent`; el runtime de `infer`
+    /// reutiliza el mismo camino). Un `T` escalar (`Int`, `String`) queda
+    /// fuera de v0 a propósito -- forzar un JSON Schema de nivel superior
+    /// para un valor no-objeto es un caso distinto (necesitaría envolverlo,
+    /// ej. `{"result": <valor>}`) que no vale la pena resolver sin un caso
+    /// de uso real todavía.
+    fn check_infer_call(&self, args: &[Spanned<Expr>], expected: &Type, env: &Env) -> Result<(), CheckError> {
+        let Type::ResultOf(ok_ty, err_ty) = expected else {
+            return Err(err(format!(
+                "'infer(...)' produce Result<T, LlmError> -- se usó donde se esperaba {expected:?}"
+            )));
+        };
+        if !matches!(err_ty.as_ref(), Type::Enum(name) if name == "LlmError") {
+            return Err(err(format!(
+                "'infer(...)' siempre produce Result<T, LlmError> -- el tipo de error esperado acá es {err_ty:?}, no LlmError"
+            )));
+        }
+        if !matches!(ok_ty.as_ref(), Type::Struct { .. }) {
+            return Err(err(format!(
+                "'infer<T>(...)' requiere que T sea un struct (es lo que se convierte en el JSON Schema de salida estructurada) -- se encontró {ok_ty:?}"
+            )));
+        }
+        let [prompt] = args else {
+            return Err(err("'infer(...)' toma exactamente 1 argumento: infer(prompt: String)"));
+        };
+        self.check_expr(prompt, &Type::String, env)
     }
 
     fn check_single_field(
@@ -2307,6 +2401,20 @@ impl Checker {
             }
             Expr::Call { callee, args } => {
                 if let Expr::Ident(name) = &callee.node {
+                    // `infer(...)` (Bloque C, inferencia tipada) es de modo
+                    // CHEQUEO puro -- ver el brazo de `Expr::Call` en
+                    // `check_expr_inner`, mismo criterio que `Result.Ok{..}`:
+                    // el tipo `T` de salida sale del `expected`
+                    // (`Result<T, LlmError>`), no hay de dónde sintetizarlo
+                    // sin ese contexto. Si el flujo llega ACÁ es porque no
+                    // había ningún `expected` (ej. `let x = infer(...);` sin
+                    // anotación, o un `infer(...)` suelto como sentencia) --
+                    // error dedicado en vez de "variable no declarada: 'infer'".
+                    if name == "infer" && !env.contains_key("infer") && !self.fns.contains_key("infer") {
+                        return Err(err(
+                            "'infer(...)' necesita un tipo de retorno esperado conocido (Result<T, LlmError>) -- usalo directo como cuerpo de un rpc con esa firma, o anotá el 'let' explícitamente: let x: Result<T, LlmError> = infer(prompt)",
+                        ));
+                    }
                     if name == "assert" && !env.contains_key("assert") && !self.fns.contains_key("assert") {
                         if args.is_empty() || args.len() > 2 {
                             return Err(err("'assert' toma 1 o 2 argumentos: assert(cond: Bool, [msg: String])"));
@@ -3163,6 +3271,86 @@ mod tests {
         let program = parse(tokens).unwrap_or_else(|e| panic!("{e:?}"));
         let offset = src.find(needle).unwrap_or_else(|| panic!("'{needle}' no aparece en el source de prueba: {src}"));
         Checker::hover_type_at(&program, offset)
+    }
+
+    // ---- infer<T>() / LlmError (Bloque C) ----
+
+    const INFER_PRELUDE: &str = r#"
+type Triage = { priority: String, summary: String }
+"#;
+
+    #[test]
+    fn infer_bien_formado_dentro_de_un_rpc_con_llm_tipa() {
+        let src = format!(
+            "{INFER_PRELUDE}service Support with Llm {{ rpc triage(t: String) -> Result<Triage, LlmError> {{ infer(t) }} }}"
+        );
+        assert!(check_source(&src).is_ok(), "{:?}", check_source(&src));
+    }
+
+    #[test]
+    fn infer_sin_with_llm_es_rechazado_por_capacidades() {
+        let src = format!(
+            "{INFER_PRELUDE}service Support {{ rpc triage(t: String) -> Result<Triage, LlmError> {{ infer(t) }} }}"
+        );
+        let msg = format!("{:?}", check_source(&src).unwrap_err());
+        assert!(msg.contains("Llm"), "{msg}");
+    }
+
+    #[test]
+    fn infer_no_puede_llamarse_desde_un_component() {
+        let src = format!(
+            "{INFER_PRELUDE}component Panel with Dom {{ state r: Bool = false\n onMount {{ let x: Result<Triage, LlmError> = infer(\"hola\"); }}\n view {{ <div>{{\"x\"}}</div> }} }}"
+        );
+        let msg = format!("{:?}", check_source(&src).unwrap_err());
+        assert!(msg.contains("browser"), "{msg}");
+    }
+
+    #[test]
+    fn infer_con_t_no_struct_es_rechazado() {
+        let src = "service S with Llm { rpc f(p: String) -> Result<Int, LlmError> { infer(p) } }";
+        let msg = format!("{:?}", check_source(src).unwrap_err());
+        assert!(msg.contains("struct"), "{msg}");
+    }
+
+    #[test]
+    fn infer_con_tipo_de_error_distinto_de_llmerror_es_rechazado() {
+        let src = format!(
+            "{INFER_PRELUDE}enum OtroError {{ Falla }}\nservice S with Llm {{ rpc f(p: String) -> Result<Triage, OtroError> {{ infer(p) }} }}"
+        );
+        let msg = format!("{:?}", check_source(&src).unwrap_err());
+        assert!(msg.contains("LlmError"), "{msg}");
+    }
+
+    #[test]
+    fn infer_sin_tipo_esperado_conocido_da_error_dedicado() {
+        let src = "fn f() -> Int { let x = infer(\"hola\"); 1 }";
+        let msg = format!("{:?}", check_source(src).unwrap_err());
+        assert!(msg.contains("tipo de retorno esperado"), "{msg}");
+    }
+
+    /// `LlmError` funciona con la maquinaria de `match` existente sin
+    /// ningún caso especial -- confirma que reusar `EnumDecl` en vez de una
+    /// rama de `Type` hardcodeada fue la decisión correcta.
+    ///
+    /// `infer(...)` no puede ser el scrutinee DIRECTO de un `match` (el
+    /// scrutinee se SINTETIZA, y `infer` es de modo chequeo puro, ver
+    /// `infer_sin_tipo_esperado_conocido_da_error_dedicado`) -- por eso acá
+    /// se liga primero a un `let` con anotación explícita, que sí empuja el
+    /// `expected` que `infer` necesita.
+    #[test]
+    fn llmerror_es_exhaustivo_en_match_como_cualquier_enum() {
+        let src = format!(
+            "{INFER_PRELUDE}service S with Llm {{\n  rpc f(p: String) -> String {{\n    let r: Result<Triage, LlmError> = infer(p);\n    match r {{\n      Result.Ok {{ value: v }} => v.summary,\n      Result.Err {{ error: e }} => match e {{\n        LlmError.InvalidOutput {{ details: d }} => d,\n        LlmError.ProviderError {{ message: m }} => m,\n      }},\n    }}\n  }}\n}}"
+        );
+        assert!(check_source(&src).is_ok(), "{:?}", check_source(&src));
+    }
+
+    /// Un `enum LlmError` declarado por el usuario gana sobre el builtin --
+    /// precedencia documentada en `build_symbols`, no un choque.
+    #[test]
+    fn enum_llmerror_declarado_por_el_usuario_tiene_precedencia() {
+        let src = "enum LlmError { Custom }\nservice S with Llm { rpc f(p: String) -> Result<Int, LlmError> { Result.Err { error: LlmError.Custom {} } } }";
+        assert!(check_source(src).is_ok(), "{:?}", check_source(src));
     }
 
     // ---- guarda de ciclo en resolve_type (stack overflow real antes de

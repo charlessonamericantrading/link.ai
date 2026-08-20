@@ -211,6 +211,53 @@ El compilador `linkc` compila automáticamente estos bloques en:
 1. Herramientas nativas de **Model Context Protocol (MCP)** expuestas vía stdio o SSE (`linkc mcp`).
 2. Definiciones JSON-Schema compatibles con OpenAI Tools y Anthropic Tool Calling.
 
+### 6.1 Inferencia Tipada (`infer<T>()`)
+
+> **Estado:** el chequeo de tipos, la verificación de capacidades y la
+> exhaustividad de `match` sobre `LlmError` están implementados y
+> verificados. La ejecución real (la llamada de red a un proveedor de LLM)
+> **todavía no está implementada** -- `linkc test`/`linkc serve` fallan con
+> un error explícito, no en silencio, si un programa que compila intenta
+> ejecutar `infer(...)`.
+
+`infer<T>()` es una llamada de biblioteca especial (no una palabra clave
+nueva) que fuerza al modelo a devolver una instancia estructurada de `T`.
+Solo es válida en una posición donde el tipo esperado ya se conoce como
+`Result<T, LlmError>` -- el mismo mecanismo de chequeo bidireccional
+(`⇐`) que ya usa la construcción de `Result.Ok{}`/`Result.Err{}` (§3.5):
+
+```link
+type Triage = {
+    priority: String,
+    summary: String,
+}
+
+service Support with Llm {
+    rpc triage(ticket: String) -> Result<Triage, LlmError> {
+        infer(ticket)
+    }
+}
+```
+
+Reglas:
+- `T` debe resolver a un `struct` -- es lo que se convierte en el JSON
+  Schema que fuerza la salida estructurada del modelo.
+- El tipo de error siempre es `LlmError`, un enum **builtin** (como
+  `Result`/`Patch`/`Map`) con dos variantes: `InvalidOutput { details:
+  String }` (el modelo no devolvió algo que matchee `T`) y
+  `ProviderError { message: String }` (fallo de red/API). Un programa
+  puede declarar su propio `enum LlmError { ... }`, que tiene precedencia
+  sobre el builtin.
+- Requiere la capacidad `Llm` (`with Llm`, ver `docs/capabilities.md`).
+  `Llm` está **ausente** del entorno `browser` a propósito: un `component`
+  nunca puede llamar `infer<T>()` directo, siempre a través de un `rpc` --
+  es lo que hace que un presupuesto de tokens y una traza de evaluación
+  sean imponibles desde un único punto, en vez de desde cualquier parte
+  del cliente.
+- Sin un tipo esperado conocido (ej. `let x = infer(prompt);` sin
+  anotación), es un error de compilación explícito, no una inferencia
+  silenciosa de `Dynamic`.
+
 ---
 
 ## 7. Pipeline del Compilador y Targets de Emisión

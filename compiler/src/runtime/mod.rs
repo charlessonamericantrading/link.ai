@@ -457,6 +457,20 @@ pub(crate) fn eval_expr(
                         };
                         return Err(err(msg));
                     }
+                    // `infer<T>()` (Bloque C) ya tipa y verifica capacidades
+                    // (ver checker.rs::check_infer_call, effects.rs::Cap::Llm)
+                    // -- la llamada real a un proveedor de LLM todavía no
+                    // está implementada acá. Sin este caso, un programa que
+                    // compila perfecto caería al camino de "variable no
+                    // declarada: 'infer'" de más abajo, un mensaje que
+                    // contradice al propio compilador (SÍ la declaró, para
+                    // eso existe el chequeo especial). Error honesto en vez
+                    // de esa confusión, hasta que la ejecución real exista.
+                    if name == "infer" {
+                        return Err(err(
+                            "'infer(...)' todavía no tiene una implementación de runtime -- tipa y verifica capacidades correctamente, pero ejecutarlo con 'linkc test'/'linkc serve' no está soportado todavía",
+                        ));
+                    }
                 }
             }
             let callee_v = eval_expr(callee, env, db, fns, checker, sessions, current_token, step_budget)?;
@@ -3391,6 +3405,36 @@ mod tests {
         assert!(summary.failed[0].1.contains("condicion esperada falsa"));
         assert_eq!(summary.failed[1].0, "test que falla por panic");
         assert!(summary.failed[1].1.contains("algo exploto"));
+    }
+
+    /// `infer<T>()` (Bloque C) ya tipa y verifica capacidades
+    /// (checker.rs::check_infer_call) -- ejecutarlo todavía no. Sin este
+    /// caso especial, un programa que compila perfecto caería a "variable
+    /// no declarada: 'infer'" acá, un mensaje que se contradice con lo que
+    /// el propio compilador ya sabe sobre 'infer'. Verifica el error
+    /// honesto en su lugar, no que la llamada real funcione (no la hace
+    /// todavía).
+    #[test]
+    fn infer_da_un_error_de_runtime_honesto_no_variable_no_declarada() {
+        let code = r#"
+        type Triage = { priority: String }
+        service Support with Llm {
+            rpc triage(t: String) -> Result<Triage, LlmError> { infer(t) }
+        }
+        test "usa infer" {
+            let r = Support.triage("algo urgente");
+            assert(true);
+        }
+        "#;
+        let program = crate::parser::parse(crate::lexer::tokenize(code).unwrap()).unwrap();
+        let summary = run_program_tests(&program).expect("ejecucion de tests");
+        assert_eq!(summary.failed.len(), 1);
+        assert!(
+            summary.failed[0].1.contains("implementación de runtime"),
+            "{}",
+            summary.failed[0].1
+        );
+        assert!(!summary.failed[0].1.contains("no declarada"), "{}", summary.failed[0].1);
     }
 
     #[test]

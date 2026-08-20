@@ -32,7 +32,7 @@ Las capacidades se declaran por **grupo** (`with Db`) y se requieren por **opera
 | `Dom` | — | tener `state` o `onMount` en un `component` |
 | `Time` | — | `now()` |
 | `Random` | — | `crypto.uuid`, `crypto.randomToken`, `crypto.hashPassword` |
-| `Llm` | — | *(reservado para inferencia tipada)* |
+| `Llm` | — | `infer<T>()` -- ver SPEC.md §6.1 (tipa y verifica capacidades; ejecución real todavía no implementada) |
 
 `crypto.hashSha256` y `crypto.verifyPassword` son **puras**: un hash es una función determinista de su entrada, así que pueden correr en código compartido y verificarse con el mismo código en cliente y servidor.
 

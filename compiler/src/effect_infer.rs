@@ -1176,6 +1176,23 @@ service S with Db {
         );
     }
 
+    /// Bloque C: `infer(...)` es solo otro identificador libre para el
+    /// walker (no hace falta ningún caso especial en este archivo) --
+    /// `effect_of_free_fn("infer")` ya lo resuelve a `Cap::Llm`.
+    #[test]
+    fn infer_marca_llm() {
+        let t = infer(
+            r#"
+type Triage = { priority: String }
+service S with Llm {
+    rpc triage(p: String) -> Result<Triage, LlmError> { infer(p) }
+}
+"#,
+        );
+        let node = NodeId::Rpc { service: "S".into(), member: "triage".into() };
+        assert_eq!(t.required(&node), CapSet::from([Cap::Llm]));
+    }
+
     #[test]
     fn agente_infiere_sus_capacidades_sin_declararlas() {
         let t = infer(&with_prelude(

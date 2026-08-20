@@ -242,22 +242,20 @@ impl Target {
 /// - `Server` tiene todo: es la frontera de confianza, no hay nada de lo
 ///   que protegerlo respecto de sí mismo.
 ///
-/// TODO(política -- decisión pendiente del autor): la fila de `Browser`.
-/// Hoy está el default conservador del SPEC §2 (`Dom`, `Net.fetch`,
+/// `Browser`: el default conservador del SPEC §2 (`Dom`, `Net.fetch`,
 /// `Env.getPublic`) más `Time`/`Random`, que el navegador tiene de forma
 /// inevitable (`Date.now()`, `crypto.getRandomValues()` existen en la
 /// plataforma; prohibirlos no aporta seguridad, solo fricción).
 ///
-/// La pregunta abierta es `Llm`: se permite que un `component` llame a
-/// `infer<T>()` directo desde el navegador?
-///   - Permitirlo -> apps demo y prototipos sin backend, pero la API key del
-///     modelo termina en el bundle, o hace falta un proxy que el lenguaje
-///     no modela todavía.
-///   - Prohibirlo -> toda inferencia pasa por un `rpc`, lo que hace que el
-///     presupuesto de tokens (`@budget`) y las trazas de eval sean
-///     imponibles de verdad, a costa de obligar a un servidor siempre.
-///
-/// El default de abajo es prohibirlo (`Llm` ausente de `Browser`).
+/// `Llm` está deliberadamente AUSENTE de `Browser` -- decisión tomada, no
+/// pendiente. Un `component` no puede llamar `infer<T>()` directo: toda
+/// inferencia pasa por un `rpc`. La alternativa (permitirlo) habilitaría
+/// demos sin backend, pero a costa de que la API key del modelo termine en
+/// el bundle del navegador (o de inventar un proxy que el lenguaje no
+/// modela todavía) -- y perdería la propiedad que hace útil `@budget`
+/// (Bloque C) y las trazas de eval: si cualquier componente puede invocar
+/// al modelo directo, no hay un único punto por el que ese presupuesto se
+/// pueda imponer de verdad.
 pub fn allowed_groups(target: Target) -> GroupSet {
     let mut set = GroupSet::new();
     match target {
@@ -425,6 +423,16 @@ pub fn effect_of_free_fn(name: &str) -> CapSet {
     if name == "now" {
         set.insert(Cap::Time);
     }
+    // `infer<T>()` (Bloque C) llama a un proveedor de LLM externo -- es
+    // exactamente para lo que existe `Cap::Llm`. No se necesita ningún
+    // cambio en `effect_infer.rs`: su walker ya llama a
+    // `effect_of_free_fn(name)` para cualquier identificador que no sea un
+    // `fn`/servicio/componente conocido (ver `walk_call`), así que esto
+    // alcanza para que `infer` entre al mismo sistema de inferencia de
+    // efectos que `db`/`http`/`crypto` sin tocar ese archivo.
+    if name == "infer" {
+        set.insert(Cap::Llm);
+    }
     // `assert` y `panic` no tienen efectos modelados: abortan, no observan
     // ni mutan nada del mundo exterior.
     set
@@ -542,6 +550,18 @@ mod tests {
         assert_eq!(effect_of_free_fn("now"), CapSet::from([Cap::Time]));
         assert!(effect_of_free_fn("assert").is_empty());
         assert!(effect_of_free_fn("panic").is_empty());
+    }
+
+    #[test]
+    fn infer_requiere_llm() {
+        assert_eq!(effect_of_free_fn("infer"), CapSet::from([Cap::Llm]));
+    }
+
+    #[test]
+    fn llm_prohibido_en_shared_y_browser_permitido_en_server() {
+        assert!(!is_op_allowed(Target::Shared, Cap::Llm));
+        assert!(!is_op_allowed(Target::Browser, Cap::Llm));
+        assert!(is_op_allowed(Target::Server, Cap::Llm));
     }
 
     #[test]
