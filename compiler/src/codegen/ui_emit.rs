@@ -28,12 +28,17 @@
 //
 // ## Lo que sigue sin traducirse (límite real, no escondido)
 //
-// Fuera de `.length()` (el único método builtin no-RPC que los ejemplos
-// usan dentro de un `component`), este módulo sigue sin mapear el resto de
-// los métodos builtin de `checker.rs` (`.contains`, `.toUpper`, `.take`,
-// etc.) a su equivalente de JS -- una llamada a esos métodos dentro de un
-// `component` hoy se emite tal cual y no compila. Documentado acá para que
-// el próximo que lo encuentre no lo redescubra desde cero.
+// `.length()`, `.take(n)`, `.contains`/`.toUpper`/`.toLower`, y los módulos
+// `math`/`json` completos ya se traducen (ver `js_builtin_module`/
+// `js_method_rename` más abajo). Lo que sigue sin mapear es `crypto.*`
+// (necesitaría la Web Crypto API real, que es ASYNC), `base64.*`
+// (necesitaría manejo explícito de UTF-8, `btoa`/`atob` nativos no
+// alcanzan) y `env.*` (sin equivalente real dentro de un bundle de
+// navegador sin una convención de inyección en build-time que este
+// compilador no modela todavía) -- una llamada a cualquiera de esos tres
+// dentro de un `component` hoy se emite tal cual y no compila. Documentado
+// en el doc comment de `js_builtin_module` para que el próximo que lo
+// encuentre no lo redescubra desde cero.
 
 use crate::ast::*;
 use std::cell::RefCell;
@@ -416,6 +421,46 @@ fn render_stmt(stmt: &Stmt, states: &[StateDecl], ctx: &RenderCtx) -> String {
 /// programa (no chequea shadowing local -- ver la nota de módulo: es un
 /// límite deliberado de este codegen, no del sistema de capacidades, que sí
 /// lo verifica en `effect_infer.rs`), devuelve el nombre del servicio.
+/// Módulos builtin de Link.ai con equivalente directo y SEGURO en JS --
+/// nunca async, nunca necesita una librería aparte. Solo `math`/`json`: los
+/// nombres de método ya coinciden 1:1, cambia únicamente la capitalización
+/// del módulo (Link usa minúscula, JS usa `Math`/`JSON`).
+///
+/// `crypto`/`base64`/`env` NO están acá a propósito, no por olvido:
+/// - `crypto.hashSha256`/`hashPassword`/etc necesitarían la Web Crypto API
+///   real (`crypto.subtle.digest`), que es ASYNC -- el mismo problema que
+///   ya resolvió el puente de RPC más arriba en este archivo, pero acá
+///   para un método builtin en vez de una llamada a servicio. No
+///   implementado todavía.
+/// - `base64.encode`/`decode` necesitarían manejo explícito de UTF-8
+///   (`btoa`/`atob` nativos solo son seguros para Latin1); implementarlo
+///   mal sería peor que no implementarlo.
+/// - `env.*` no tiene ningún equivalente real dentro de un bundle de
+///   navegador sin una convención de inyección en build-time (tipo
+///   `import.meta.env.VITE_*`) que este compilador no modela todavía.
+///
+/// Los tres se emiten tal cual si se usan dentro de un `component` y no
+/// compilan -- documentado como límite real, no escondido.
+fn js_builtin_module(name: &str) -> Option<&'static str> {
+    match name {
+        "math" => Some("Math"),
+        "json" => Some("JSON"),
+        _ => None,
+    }
+}
+
+/// Métodos de `String`/`List` (GRAMMAR.md §3.8) cuyo nombre en Link.ai no
+/// coincide con el de JS pero existen con comportamiento idéntico bajo
+/// otro nombre.
+fn js_method_rename(link_method: &str) -> Option<&'static str> {
+    match link_method {
+        "contains" => Some("includes"),
+        "toUpper" => Some("toUpperCase"),
+        "toLower" => Some("toLowerCase"),
+        _ => None,
+    }
+}
+
 fn rpc_target<'e>(callee: &'e Expr, ctx: &RenderCtx) -> Option<&'e str> {
     let Expr::FieldAccess { base, field } = callee else { return None };
     let Expr::Ident(name) = &base.node else { return None };
@@ -479,14 +524,41 @@ fn render_expr(expr: &Expr, states: &[StateDecl], ctx: &RenderCtx) -> String {
                 let args_rendered = args.iter().map(|a| render_expr(&a.node, states, ctx)).collect::<Vec<_>>().join(", ");
                 return format!("await {}.{}({})", client_var_name(service), field, args_rendered);
             }
-            // `.length()` (String Y List, GRAMMAR.md §3.8) es el único
-            // método builtin no-RPC que los ejemplos del repo usan dentro
-            // de un `component` -- JS solo tiene `.length` como propiedad,
-            // nunca como método. Ver la nota de módulo para el resto de los
-            // builtins, que todavía no se traducen acá.
             if let Expr::FieldAccess { base, field } = &callee.node {
+                // Módulo builtin global (`math.sqrt(...)`, `json.parse(...)`)
+                // -- el nombre del módulo cambia (Link usa minúscula, JS
+                // `Math`/`JSON` van en mayúscula), los métodos ya coinciden
+                // 1:1 en nombre y firma. Antes de esto, `math.sqrt(4.0)`
+                // se emitía tal cual -- `math` no existe en JS, ni siquiera
+                // llegaba a fallar por el método, fallaba por el módulo.
+                if let Expr::Ident(module) = &base.node {
+                    if let Some(js_module) = js_builtin_module(module) {
+                        let args_rendered = args.iter().map(|a| render_expr(&a.node, states, ctx)).collect::<Vec<_>>().join(", ");
+                        return format!("{js_module}.{field}({args_rendered})");
+                    }
+                }
+                // `.length()` (String Y List, GRAMMAR.md §3.8) -- JS solo
+                // tiene `.length` como propiedad, nunca como método.
                 if field == "length" && args.is_empty() {
                     return format!("{}.length", render_expr(&base.node, states, ctx));
+                }
+                // Métodos de instancia cuyo nombre no coincide con el de JS
+                // pero que existen con comportamiento idéntico bajo otro
+                // nombre (`contains`/`toUpper`/`toLower`) -- ver
+                // `js_method_rename`. `startsWith`/`endsWith`/`trim`/
+                // `toString`/`filter`/`map`/`join`/`reverse` ya coinciden
+                // de nombre con JS, no necesitan nada acá.
+                if let Some(js_method) = js_method_rename(field) {
+                    let args_rendered = args.iter().map(|a| render_expr(&a.node, states, ctx)).collect::<Vec<_>>().join(", ");
+                    return format!("{}.{js_method}({args_rendered})", render_expr(&base.node, states, ctx));
+                }
+                // `.take(n)` -- JS no tiene un equivalente de nombre igual
+                // para "los primeros n elementos"; `.slice(0, n)` es la
+                // forma real.
+                if field == "take" {
+                    if let [n] = args.as_slice() {
+                        return format!("{}.slice(0, {})", render_expr(&base.node, states, ctx), render_expr(&n.node, states, ctx));
+                    }
                 }
             }
             let args_rendered = args.iter().map(|a| render_expr(&a.node, states, ctx)).collect::<Vec<_>>().join(", ");
@@ -790,6 +862,50 @@ component Solo(n: Int, onSelect: (Int) -> Void) {
         ));
         assert!(out.contains("\"x\".length"), "{out}");
         assert!(!out.contains("\"x\".length()"), "{out}");
+    }
+
+    #[test]
+    fn contains_se_traduce_a_includes() {
+        let out = emit("component Panel { view { <div>{\"x\".contains(\"y\")}</div> } }");
+        assert!(out.contains("\"x\".includes(\"y\")"), "{out}");
+    }
+
+    #[test]
+    fn to_upper_y_to_lower_se_traducen_a_sus_equivalentes_de_js() {
+        let out = emit(
+            "component Panel { view { <div>{\"x\".toUpper()}{\"y\".toLower()}</div> } }",
+        );
+        assert!(out.contains("\"x\".toUpperCase()"), "{out}");
+        assert!(out.contains("\"y\".toLowerCase()"), "{out}");
+    }
+
+    #[test]
+    fn take_se_traduce_a_slice() {
+        let out = emit(&format!("{PRELUDE}\ncomponent Panel {{ view {{ <div>{{[1, 2, 3].take(2).length}}</div> }} }}\n"));
+        assert!(out.contains("[1, 2, 3].slice(0, 2)"), "{out}");
+    }
+
+    #[test]
+    fn modulo_math_se_traduce_a_math_mayuscula() {
+        let out = emit("component Panel { view { <div>{math.sqrt(4.0)}</div> } }");
+        assert!(out.contains("Math.sqrt(4)"), "{out}");
+        assert!(!out.contains("math.sqrt"), "{out}");
+    }
+
+    #[test]
+    fn modulo_json_se_traduce_a_json_mayuscula() {
+        let out = emit("component Panel(x: String) { view { <div>{json.stringify(x)}</div> } }");
+        assert!(out.contains("JSON.stringify(x)"), "{out}");
+    }
+
+    /// Métodos ya de nombre igual a JS (`startsWith`/`endsWith`/`trim`/
+    /// `filter`/`map`/`join`/`reverse`) no deben tocarse -- este test fija
+    /// que la traducción es selectiva, no una reescritura general de
+    /// cualquier llamada a método.
+    #[test]
+    fn metodos_ya_iguales_a_js_no_se_alteran() {
+        let out = emit("component Panel(s: String) { view { <div>{s.trim().startsWith(\"a\")}</div> } }");
+        assert!(out.contains("s.trim().startsWith(\"a\")"), "{out}");
     }
 
     /// `LeadStatus.Qualified {}` sobre un enum "simple" (todas sus
