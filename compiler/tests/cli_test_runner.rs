@@ -44,7 +44,7 @@ fn test_runner_cli_runs_passing_tests_and_returns_success() {
         type User = { id: Int, name: String }
         db { users: User[] }
 
-        service UsersService {
+        service UsersService with Db {
             rpc add(name: String) -> User {
                 db.users.insert(User { id: 0, name: name })
             }

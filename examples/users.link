@@ -69,7 +69,7 @@ fn validate(input: NewUser) -> ValidateResult {
   }
 }
 
-service Users {
+service Users with Db, Auth {
   rpc list(limit: Int = 20) -> User[] {
     db.users.all().take(limit)
   }

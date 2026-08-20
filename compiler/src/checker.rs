@@ -39,6 +39,74 @@ fn err(msg: impl Into<String>) -> CheckError {
     CheckError { message: msg.into(), span: None, file: None }
 }
 
+/// Verificación de capacidades (Bloque A, iteración 3).
+///
+/// Corre DESPUÉS del chequeo de tipos, sobre el programa entero, porque
+/// necesita el grafo de llamadas completo: un `rpc` puede requerir `Db` por
+/// culpa de un `fn` declarado 200 líneas más abajo, y eso no se sabe hasta
+/// haber visto todo. Ver `effect_infer` para el porqué de la pasada aparte.
+///
+/// Los errores salen con el mismo `span` + `file` que cualquier error de
+/// tipos, así que `main.rs::report_check_errors` los renderiza con snippet y
+/// caret sin ningún caso especial.
+fn check_capabilities(program: &Program, item_files: &[PathBuf]) -> Vec<CheckError> {
+    use crate::effect_infer::{EffectTable, NodeId};
+
+    let table = EffectTable::infer(program);
+
+    // `capability Foo { ... }` declarada por el usuario: `with Foo` contra
+    // una de estas es legal aunque `Foo` no sea builtin.
+    let user_caps: HashSet<String> = program
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Capability(c) => Some(c.name.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // El análisis de efectos trabaja sobre el `Program` ya fusionado y no
+    // conoce archivos; este mapa le devuelve la identidad de archivo a cada
+    // nodo para que un error en un archivo importado no pierda su snippet.
+    let mut node_file: HashMap<NodeId, PathBuf> = HashMap::new();
+    for (index, item) in program.items.iter().enumerate() {
+        let Some(file) = item_files.get(index) else { continue };
+        match item {
+            Item::Fn(f) => {
+                node_file.insert(NodeId::Fn(f.name.clone()), file.clone());
+            }
+            Item::Service(s) => {
+                for m in &s.members {
+                    let (Member::Rpc(r) | Member::Stream(r)) = m;
+                    let node =
+                        NodeId::Rpc { service: s.name.clone(), member: r.name.clone() };
+                    node_file.insert(node, file.clone());
+                }
+            }
+            Item::Agent(a) => {
+                node_file.insert(NodeId::Agent(a.name.clone()), file.clone());
+            }
+            Item::Component(c) => {
+                node_file.insert(NodeId::Component(c.name.clone()), file.clone());
+            }
+            Item::Test(t) => {
+                node_file.insert(NodeId::Test(t.name.clone()), file.clone());
+            }
+            _ => {}
+        }
+    }
+
+    table
+        .violations(&user_caps)
+        .into_iter()
+        .map(|v| CheckError {
+            message: v.message(),
+            span: Some(v.span),
+            file: node_file.get(&v.node).cloned(),
+        })
+        .collect()
+}
+
 impl CheckError {
     /// El PRIMER stamp gana: a medida que un error burbujea desde adentro
     /// hacia afuera (ej. de una sub-expresión hasta la sentencia que la
@@ -698,6 +766,8 @@ impl Checker {
                 _ => {}
             }
         }
+
+        errors.extend(check_capabilities(program, item_files));
 
         (checker, errors)
     }
@@ -3887,7 +3957,7 @@ mod tests {
         let src = r#"
             type User = { id: Int, name: String }
             db { users: User[] }
-            service Users {
+            service Users with Db {
                 stream watchAll() -> User { db.users.all() }
             }
         "#;
@@ -4457,7 +4527,7 @@ mod tests {
     fn create_session_requires_an_enum_typed_argument() {
         let src = r#"
             enum Role { Admin, Member }
-            service S {
+            service S with Auth {
                 rpc login() -> String { auth.createSession(Role.Admin {}) }
             }
         "#;
@@ -4477,7 +4547,7 @@ mod tests {
     #[test]
     fn destroy_session_takes_zero_arguments() {
         let src = r#"
-            service S {
+            service S with Auth {
                 @authenticated
                 rpc logout() -> Void { auth.destroySession() }
             }
@@ -4638,7 +4708,7 @@ mod tests {
         let src = r#"
             type Item = { id: Int, name: String }
             db { items: Item[] }
-            service S {
+            service S with Db {
                 stream watchItems() -> Item {
                     while true {
                         db.items.subscribe()

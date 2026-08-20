@@ -1,7 +1,9 @@
 //! Linter estático para análisis de calidad de código en Link.
-//! Detecta variables no utilizadas, mutabilidad redundante y tests vacíos.
+//! Detecta variables no utilizadas, mutabilidad redundante, tests vacíos y
+//! capacidades declaradas de más.
 
 use crate::ast::{Block, Expr, Item, Member, Program, Stmt};
+use crate::effect_infer::{EffectTable, NodeId};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LintWarning {
@@ -62,7 +64,72 @@ pub fn lint_program(program: &Program) -> Vec<LintWarning> {
         }
     }
 
+    lint_unused_capabilities(program, &mut warnings);
+
     warnings
+}
+
+/// `with Db, Net` cuando el cuerpo solo usa `Db` no es un error -- el
+/// checker (`checker.rs::check_capabilities`) ya lo deja pasar a propósito,
+/// porque declarar de más es seguro (ver docs/capabilities.md §6). Pero sí
+/// es ruido: infla la superficie de confianza que un revisor humano o un
+/// host de agentes de IA le atribuye a un `service`/`component`, y hace que
+/// `linkc doc` / el manifiesto MCP describan una herramienta como más
+/// invasiva de lo que en verdad es. Por eso vive acá, en el linter de
+/// calidad, y no como error de tipos.
+fn lint_unused_capabilities(program: &Program, warnings: &mut Vec<LintWarning>) {
+    let table = EffectTable::infer(program);
+    for item in &program.items {
+        let (node, name, span) = match item {
+            Item::Service(s) if !s.capabilities.is_empty() => {
+                // Un warning por servicio alcanza -- reportar por cada rpc
+                // repetiría el mismo consejo tantas veces como miembros
+                // tenga, sin agregar información nueva.
+                let unused: std::collections::BTreeSet<_> = s
+                    .members
+                    .iter()
+                    .map(|m| {
+                        let (Member::Rpc(r) | Member::Stream(r)) = m;
+                        table.unused_declared(&NodeId::Rpc {
+                            service: s.name.clone(),
+                            member: r.name.clone(),
+                        })
+                    })
+                    .reduce(|a, b| a.intersection(&b).copied().collect())
+                    .unwrap_or_default();
+                if unused.is_empty() {
+                    continue;
+                }
+                let names: Vec<&str> = unused.iter().map(|g| g.as_str()).collect();
+                warnings.push(LintWarning {
+                    rule: "unused-capability",
+                    message: format!(
+                        "el servicio '{}' declara 'with {}' pero ningún rpc la usa realmente",
+                        s.name,
+                        names.join(", ")
+                    ),
+                    line: s.span.line,
+                    col: s.span.col,
+                });
+                continue;
+            }
+            Item::Component(c) if !c.capabilities.is_empty() => {
+                (NodeId::Component(c.name.clone()), c.name.clone(), c.span)
+            }
+            _ => continue,
+        };
+        let unused = table.unused_declared(&node);
+        if unused.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = unused.iter().map(|g| g.as_str()).collect();
+        warnings.push(LintWarning {
+            rule: "unused-capability",
+            message: format!("'{}' declara 'with {}' pero no lo usa realmente", name, names.join(", ")),
+            line: span.line,
+            col: span.col,
+        });
+    }
 }
 
 fn lint_block(block: &Block, warnings: &mut Vec<LintWarning>) {
@@ -240,6 +307,73 @@ mod tests {
         let fixed = fix_source(code, &warnings);
         assert!(fixed.contains("let _unused = 42;"));
         assert!(fixed.contains("let never_changed = 100;"));
+    }
+
+    fn lint(src: &str) -> Vec<LintWarning> {
+        let tokens = lexer::tokenize(src).expect("lex");
+        let program = parser::parse(tokens).expect("parse");
+        lint_program(&program)
+    }
+
+    #[test]
+    fn componente_con_capacidad_sin_usar_se_marca() {
+        let warnings = lint(
+            r#"
+component Panel with Dom, Net {
+    state n: Int = 0
+    view { <div>{n}</div> }
+}
+"#,
+        );
+        let w = warnings.iter().find(|w| w.rule == "unused-capability").expect("deberia advertir");
+        assert!(w.message.contains("Net"), "{}", w.message);
+        assert!(!w.message.contains("Dom"), "Dom si se usa, no deberia aparecer: {}", w.message);
+    }
+
+    #[test]
+    fn componente_sin_capacidades_sobrantes_no_advierte() {
+        let warnings = lint(
+            r#"
+component Panel with Dom {
+    state n: Int = 0
+    view { <div>{n}</div> }
+}
+"#,
+        );
+        assert!(!warnings.iter().any(|w| w.rule == "unused-capability"), "{warnings:?}");
+    }
+
+    #[test]
+    fn servicio_con_capacidad_sin_usar_por_ningun_rpc_se_marca() {
+        let warnings = lint(
+            r#"
+type User = { id: Int, name: String }
+db { users: User[] }
+service S with Db, Net {
+    rpc list() -> User[] { db.users.all() }
+}
+"#,
+        );
+        let w = warnings.iter().find(|w| w.rule == "unused-capability").expect("deberia advertir");
+        assert!(w.message.contains("Net"), "{}", w.message);
+    }
+
+    /// El caso que justifica el `intersection` entre miembros: si CUALQUIER
+    /// rpc del servicio usa la capacidad, el servicio entero no la tiene de
+    /// mas -- no hay forma de declararla "solo para ese rpc".
+    #[test]
+    fn capacidad_usada_por_al_menos_un_rpc_no_se_marca_para_el_servicio() {
+        let warnings = lint(
+            r#"
+type User = { id: Int, name: String }
+db { users: User[] }
+service S with Db, Net {
+    rpc list() -> User[] { db.users.all() }
+    rpc fetchExterno() -> String { http.get("https://x.test") }
+}
+"#,
+        );
+        assert!(!warnings.iter().any(|w| w.rule == "unused-capability"), "{warnings:?}");
     }
 }
 

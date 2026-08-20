@@ -3338,7 +3338,7 @@ mod tests {
         type Item = { id: Int, name: String }
         db { items: Item[] }
 
-        service ItemsService {
+        service ItemsService with Db {
             rpc create(name: String) -> Item {
                 db.items.insert(Item { id: 0, name: name })
             }

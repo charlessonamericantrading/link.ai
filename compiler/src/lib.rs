@@ -4,6 +4,8 @@ pub mod codegen;
 pub mod diagnostics;
 pub mod doc;
 pub mod docker;
+pub mod effect_infer;
+pub mod effects;
 pub mod fmt;
 pub mod gitdep;
 pub mod lexer;

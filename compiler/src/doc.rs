@@ -3,10 +3,34 @@
 // de tipos, servicios, RPCs, anotaciones de autenticación y funciones.
 
 use crate::ast::*;
+use crate::effect_infer::{EffectTable, NodeId};
 use std::path::Path;
+
+/// Renderiza las capacidades inferidas de un nodo como una fila de badges,
+/// reusando la clase `.badge` que ya existe para "🌐 Público"/"🔒
+/// @requires(...)" -- sin CSS nuevo. Vacío si el nodo no requiere nada: un
+/// `fn` puro no necesita una fila diciendo "sin efectos".
+///
+/// Esta es la razón por la que `linkc doc` importa del Bloque A de
+/// capacidades: la documentación generada es exactamente el lugar donde un
+/// desarrollador (o un agente de IA leyendo el HTML) decide si confiar en
+/// un `rpc` sin tener que abrir el código fuente y rastrear su cuerpo.
+fn effects_badges_html(table: &EffectTable, node: &NodeId) -> String {
+    let caps = table.required(node);
+    if caps.is_empty() {
+        return String::new();
+    }
+    let badges: String = caps
+        .iter()
+        .map(|c| format!(r#"<span class="badge" title="capacidad inferida">⚡ {c}</span>"#))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(r#"<div style="margin-top:0.5rem;">{badges}</div>"#)
+}
 
 /// Genera el documento HTML completo a partir de un `Program` parseado.
 pub fn generate_html(program: &Program, file_name: &str) -> String {
+    let effects = EffectTable::infer(program);
     let title = Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -38,12 +62,12 @@ pub fn generate_html(program: &Program, file_name: &str) -> String {
             Item::Service(s) => {
                 let name = &s.name;
                 service_nav.push_str(&format!("<li><a href=\"#service-{}\">{}</a></li>", name, name));
-                services_html.push_str(&render_service(s));
+                services_html.push_str(&render_service(s, &effects));
             }
             Item::Fn(f) => {
                 let name = &f.name;
                 fn_nav.push_str(&format!("<li><a href=\"#fn-{}\">{}()</a></li>", name, name));
-                fns_html.push_str(&render_fn(f));
+                fns_html.push_str(&render_fn(f, &effects));
             }
             Item::Const(c) => {
                 consts_html.push_str(&render_const(c));
@@ -308,7 +332,7 @@ fn render_enum_decl(e: &EnumDecl) -> String {
     )
 }
 
-fn render_service(s: &ServiceDecl) -> String {
+fn render_service(s: &ServiceDecl, effects: &EffectTable) -> String {
     let name = &s.name;
     let mut rpcs_html = String::new();
     for member in &s.members {
@@ -342,6 +366,7 @@ fn render_service(s: &ServiceDecl) -> String {
                 let ret_ty = format!("{:?}", r.return_type);
                 let signature = format!("rpc {rpc_name}({}) -> {ret_ty}", params_str.join(", "));
 
+                let effects_html = effects_badges_html(effects, &NodeId::Rpc { service: name.clone(), member: rpc_name.clone() });
                 rpcs_html.push_str(&format!(
                     r#"<div style="margin-top: 1.5rem; border-top: 1px solid var(--border); padding-top: 1rem;">
   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
@@ -349,6 +374,7 @@ fn render_service(s: &ServiceDecl) -> String {
     {auth_badge}
   </div>
   <pre class="code-block">{signature}</pre>
+  {effects_html}
   {params_table}
 </div>"#
                 ));
@@ -356,6 +382,7 @@ fn render_service(s: &ServiceDecl) -> String {
             Member::Stream(st) => {
                 let stream_name = &st.name;
                 let signature = format!("stream {stream_name}() -> {:?}", st.return_type);
+                let effects_html = effects_badges_html(effects, &NodeId::Rpc { service: name.clone(), member: stream_name.clone() });
                 rpcs_html.push_str(&format!(
                     r#"<div style="margin-top: 1.5rem; border-top: 1px solid var(--border); padding-top: 1rem;">
   <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
@@ -363,6 +390,7 @@ fn render_service(s: &ServiceDecl) -> String {
     <span class="badge">📡 Realtime</span>
   </div>
   <pre class="code-block">{signature}</pre>
+  {effects_html}
 </div>"#
                 ));
             }
@@ -379,17 +407,19 @@ fn render_service(s: &ServiceDecl) -> String {
     )
 }
 
-fn render_fn(f: &FnDecl) -> String {
+fn render_fn(f: &FnDecl, effects: &EffectTable) -> String {
     let name = &f.name;
     let params: Vec<String> = f.params.iter().map(|p| format!("{}: {:?}", p.name, p.ty)).collect();
     let ret_ty = format!("{:?}", f.return_type);
     let signature = format!("fn {name}({}) -> {ret_ty}", params.join(", "));
+    let effects_html = effects_badges_html(effects, &NodeId::Fn(name.clone()));
     format!(
         r#"<div class="card" id="fn-{name}">
   <div class="card-header">
     <div class="card-title">{name}</div>
   </div>
   <pre class="code-block">{signature}</pre>
+  {effects_html}
 </div>"#
     )
 }
@@ -404,4 +434,35 @@ fn render_const(c: &ConstDecl) -> String {
 </div>"#,
         c.ty
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lexer, parser};
+
+    /// El documento generado le muestra a quien lo lee -- humano o agente
+    /// de IA -- qué toca cada `rpc` sin tener que abrir el `.link` fuente.
+    #[test]
+    fn doc_muestra_capacidades_inferidas_de_un_rpc() {
+        let src = r#"
+type User = { id: Int, name: String }
+db { users: User[] }
+service S with Db {
+    rpc list() -> User[] { db.users.all() }
+}
+"#;
+        let program = parser::parse(lexer::tokenize(src).unwrap()).unwrap();
+        let html = generate_html(&program, "app.link");
+        assert!(html.contains("Db.read"), "el html deberia listar la capacidad inferida");
+    }
+
+    /// Un `fn` puro no le agrega ruido al documento.
+    #[test]
+    fn doc_no_muestra_badge_de_efectos_para_fn_puro() {
+        let src = "fn doble(x: Int) -> Int { x * 2 }";
+        let program = parser::parse(lexer::tokenize(src).unwrap()).unwrap();
+        let html = generate_html(&program, "app.link");
+        assert!(!html.contains("capacidad inferida"), "un fn puro no deberia listar efectos");
+    }
 }

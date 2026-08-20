@@ -78,7 +78,7 @@ fn linkc_build_emits_postgres_ddl_when_db_is_declared() {
     let src = r#"
     type Post = { id: Int, title: String, published: Bool, author_id: Int, tags: String[] }
     db { posts: Post[] }
-    service Blog {
+    service Blog with Db {
         rpc get(id: Int) -> Post? { db.posts.find(id) }
     }
     "#;

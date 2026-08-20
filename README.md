@@ -4,7 +4,7 @@
 > **One single language. One type system. Zero sync mismatch. Engineered for AI Agents and Humans.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Tests: 449 Passing](https://img.shields.io/badge/Tests-449%20Passing-brightgreen.svg)](compiler)
+[![Tests: 523 Passing](https://img.shields.io/badge/Tests-523%20Passing-brightgreen.svg)](compiler)
 [![Language: Rust 2021](https://img.shields.io/badge/Compiler-Rust-orange.svg)](compiler)
 [![MCP Protocol: v1.0](https://img.shields.io/badge/MCP-Native%20Stdio%20Server-purple.svg)](SPEC.md)
 
@@ -42,10 +42,11 @@
 
 2. **System of Capabilities & Effect Isolation (`with`)**:
    - Explicit declaration of system access: `service TaskService with Db`, `component TaskApp with Dom`.
-   - **Static Isolation**: The compiler guarantees UI components cannot access server-only resources (`Db`, `Fs`), preventing accidental leakages.
+   - **Static Isolation**: capabilities are inferred by walking the whole call graph to a fixed point — a `component` cannot reach `Db`/`Fs` even through a shared `fn` three calls deep — and the compiler rejects the program with the exact call chain that introduced the leak. See [`docs/capabilities.md`](docs/capabilities.md).
 
 3. **Native AI Agent Blocks (`agent`) & MCP Server**:
    - Built-in `agent` construct describing LLM tools with JSON Schema parameters and execution logic.
+   - Every generated MCP tool manifest declares its real, inferred effect surface (`x-link-effects`: reads/writes the database, hits the network) — no other MCP server in the ecosystem publishes this today.
    - Built-in `linkc mcp` stdio JSON-RPC server ready to plug directly into Cursor, Claude Desktop, and AI workflows.
 
 4. **Multi-Target Compiler Engine (`linkc`)**:

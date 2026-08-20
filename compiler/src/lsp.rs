@@ -1,6 +1,7 @@
 use crate::ast::{self, Item, Program, TypeExpr};
 use crate::checker::Checker;
 use crate::codegen::ts_emit::render_type;
+use crate::effect_infer::{EffectTable, NodeId};
 use crate::lexer;
 use crate::modules;
 use crate::parser;
@@ -751,6 +752,33 @@ pub fn get_hover(source: &str, line0: usize, col0: usize, full_program: Option<&
 /// comportamiento existente, solo para poder correr el hover de Nivel 3
 /// (expresión arbitraria) incluso cuando `get_word_at_pos` no engancha
 /// nada (operadores, literales) sin duplicar esta lógica.
+/// Línea de hover para las capacidades inferidas de un nodo (Bloque A,
+/// iteración 4). Da al programador -- y a un IDE de agentes de IA leyendo
+/// el mismo LSP -- la superficie de efectos real sin tener que recorrer el
+/// árbol de llamadas a mano.
+///
+/// `None` cuando no hay nada que decir: un nodo sin efectos ni
+/// declaraciones sobrantes no necesita una línea vacía en el hover.
+fn effects_hover_line(table: &EffectTable, node: &NodeId) -> Option<String> {
+    let required = table.required(node);
+    let unused = table.unused_declared(node);
+    if required.is_empty() && unused.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    if required.is_empty() {
+        lines.push("**Effects:** none".to_string());
+    } else {
+        let caps: Vec<String> = required.iter().map(|c| c.to_string()).collect();
+        lines.push(format!("**Effects:** {}", caps.join(", ")));
+    }
+    if !unused.is_empty() {
+        let groups: Vec<String> = unused.iter().map(|g| g.to_string()).collect();
+        lines.push(format!("*declared but unused:* {}", groups.join(", ")));
+    }
+    Some(lines.join("  \n"))
+}
+
 fn get_hover_for_word(word: &str, source: &str, full_program: Option<&Program>) -> Option<Value> {
     let builtin_hover = match word {
         "service" => Some("Keyword `service`\n\nDefines a service exposing RPC and stream endpoints."),
@@ -795,6 +823,7 @@ fn get_hover_for_word(word: &str, source: &str, full_program: Option<&Program>) 
 
     let mut owned = None;
     let program = resolve_program(source, full_program, &mut owned)?;
+    let effects = EffectTable::infer(program);
 
     for item in &program.items {
         match item {
@@ -844,11 +873,14 @@ fn get_hover_for_word(word: &str, source: &str, full_program: Option<&Program>) 
                             .map(|p| format!("{}: {:?}", p.name, p.ty))
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let node = NodeId::Rpc { service: s.name.clone(), member: rpc.name.clone() };
+                        let code = format!("```c-script\n{} {}({}) -> {:?}\n```", kind, rpc.name, params_str, rpc.return_type);
+                        let value = match effects_hover_line(&effects, &node) {
+                            Some(fx) => format!("{code}\n\n{fx}"),
+                            None => code,
+                        };
                         return Some(json!({
-                            "contents": {
-                                "kind": "markdown",
-                                "value": format!("```c-script\n{} {}({}) -> {:?}\n```", kind, rpc.name, params_str, rpc.return_type)
-                            }
+                            "contents": { "kind": "markdown", "value": value }
                         }));
                     }
                 }
@@ -860,11 +892,19 @@ fn get_hover_for_word(word: &str, source: &str, full_program: Option<&Program>) 
                     .map(|p| format!("{}: {:?}", p.name, p.ty))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let code = format!("```c-script\nfn {}({}) -> {:?}\n```", f.name, params_str, f.return_type);
+                // Un `fn` no declara `with` (es polimórfico en entorno --
+                // ver docs/capabilities.md §4), pero sus efectos inferidos
+                // siguen siendo información real: es justo lo que le hace
+                // falta a alguien para saber, antes de llamarlo desde un
+                // `component`, si va a filtrar algo del servidor.
+                let node = NodeId::Fn(f.name.clone());
+                let value = match effects_hover_line(&effects, &node) {
+                    Some(fx) => format!("{code}\n\n{fx}"),
+                    None => code,
+                };
                 return Some(json!({
-                    "contents": {
-                        "kind": "markdown",
-                        "value": format!("```c-script\nfn {}({}) -> {:?}\n```", f.name, params_str, f.return_type)
-                    }
+                    "contents": { "kind": "markdown", "value": value }
                 }));
             }
 
@@ -887,6 +927,34 @@ fn get_hover_for_word(word: &str, source: &str, full_program: Option<&Program>) 
                         }));
                     }
                 }
+            }
+            Item::Component(c) if c.name == word => {
+                let with_clause =
+                    if c.capabilities.is_empty() { String::new() } else { format!(" with {}", c.capabilities.join(", ")) };
+                let code = format!("```c-script\ncomponent {}{}\n```", c.name, with_clause);
+                let node = NodeId::Component(c.name.clone());
+                let value = match effects_hover_line(&effects, &node) {
+                    Some(fx) => format!("{code}\n\n{fx}"),
+                    None => code,
+                };
+                return Some(json!({
+                    "contents": { "kind": "markdown", "value": value }
+                }));
+            }
+            Item::Agent(a) if a.name == word => {
+                let code = format!("```c-script\nagent {}\n```\n\n{}", a.name, a.description);
+                // Sin `with` en la gramática: acá el hover muestra SIEMPRE
+                // los efectos inferidos, nunca una declaración -- es la
+                // misma superficie que termina en `x-link-effects` del
+                // manifiesto MCP (ver codegen/mcp_emit.rs).
+                let node = NodeId::Agent(a.name.clone());
+                let value = match effects_hover_line(&effects, &node) {
+                    Some(fx) => format!("{code}\n\n{fx}"),
+                    None => code,
+                };
+                return Some(json!({
+                    "contents": { "kind": "markdown", "value": value }
+                }));
             }
             _ => {}
         }
@@ -1675,6 +1743,63 @@ mod tests {
         let hover = get_hover(code, 0, 6, None).expect("Hover debe retornar tipo");
         let markdown = hover["contents"]["value"].as_str().unwrap();
         assert!(markdown.contains("type User"));
+    }
+
+    /// Ubica `needle` dentro de `code` y devuelve (línea 0-indexada, columna
+    /// 0-indexada) de su primer carácter -- lo que `get_hover` espera.
+    fn find_line_col(code: &str, needle: &str) -> (usize, usize) {
+        let byte_offset = code.find(needle).expect("needle no encontrado");
+        let before = &code[..byte_offset];
+        let line = before.matches('\n').count();
+        let col = before.rsplit('\n').next().unwrap_or("").chars().count();
+        (line, col)
+    }
+
+    /// Bloque A, iteración 4: el hover de un `rpc` muestra sus capacidades
+    /// inferidas, no solo su firma de tipos.
+    #[test]
+    fn test_hover_rpc_muestra_efectos_inferidos() {
+        let code = "type User = { id: Int, name: String }\ndb { users: User[] }\nservice S with Db {\n    rpc list() -> User[] { db.users.all() }\n}\n";
+        let (line, col) = find_line_col(code, "list");
+        let hover = get_hover(code, line, col + 1, None).expect("hover debe resolver el rpc");
+        let markdown = hover["contents"]["value"].as_str().unwrap();
+        assert!(markdown.contains("Db.read"), "{markdown}");
+    }
+
+    /// Un `fn` sin declarar nada igual muestra lo que de verdad requiere --
+    /// es la señal que alguien necesita antes de llamarlo desde un
+    /// `component` y filtrar sin darse cuenta (ver docs/capabilities.md §5).
+    #[test]
+    fn test_hover_fn_muestra_efectos_sin_declaracion() {
+        let code = "type User = { id: Int }\ndb { users: User[] }\nfn contar() -> Int { db.users.all().length() }\n";
+        let (line, col) = find_line_col(code, "contar");
+        let hover = get_hover(code, line, col + 1, None).expect("hover debe resolver el fn");
+        let markdown = hover["contents"]["value"].as_str().unwrap();
+        assert!(markdown.contains("Db.read"), "{markdown}");
+    }
+
+    /// Un `agent` no tiene `with` en la gramática: el hover tiene que
+    /// mostrar SIEMPRE los efectos inferidos, la misma superficie que
+    /// termina en `x-link-effects` del manifiesto MCP.
+    #[test]
+    fn test_hover_agent_muestra_efectos_inferidos() {
+        let code = "type User = { id: Int }\ndb { users: User[] }\nagent Contar {\n    description: \"cuenta\"\n    input: { q: String }\n    output: Int\n    execute { db.users.all().length() }\n}\n";
+        let (line, col) = find_line_col(code, "Contar");
+        let hover = get_hover(code, line, col + 1, None).expect("hover debe resolver el agent");
+        let markdown = hover["contents"]["value"].as_str().unwrap();
+        assert!(markdown.contains("Db.read"), "{markdown}");
+    }
+
+    /// Una capacidad declarada de más se marca como no usada -- material
+    /// para un lint futuro, visible ya en el hover.
+    #[test]
+    fn test_hover_component_marca_capacidad_declarada_sin_usar() {
+        let code = "component Panel with Dom, Net {\n    state n: Int = 0\n    view { <div>{n}</div> }\n}\n";
+        let (line, col) = find_line_col(code, "Panel");
+        let hover = get_hover(code, line, col + 1, None).expect("hover debe resolver el component");
+        let markdown = hover["contents"]["value"].as_str().unwrap();
+        assert!(markdown.contains("declared but unused"), "{markdown}");
+        assert!(markdown.contains("Net"), "{markdown}");
     }
 
     #[test]
