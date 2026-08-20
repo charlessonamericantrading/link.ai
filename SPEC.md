@@ -213,12 +213,18 @@ El compilador `linkc` compila automáticamente estos bloques en:
 
 ### 6.1 Inferencia Tipada (`infer<T>()`)
 
-> **Estado:** el chequeo de tipos, la verificación de capacidades y la
-> exhaustividad de `match` sobre `LlmError` están implementados y
-> verificados. La ejecución real (la llamada de red a un proveedor de LLM)
-> **todavía no está implementada** -- `linkc test`/`linkc serve` fallan con
-> un error explícito, no en silencio, si un programa que compila intenta
-> ejecutar `infer(...)`.
+> **Estado:** implementado de punta a punta -- chequeo de tipos,
+> verificación de capacidades, exhaustividad de `match` sobre `LlmError`, y
+> ejecución real contra la Messages API de Anthropic (`linkc test`/`linkc
+> serve`), con reintento automático (una vez) cuando la salida del modelo no
+> matchea el schema de `T`, usando el error de validación real como
+> feedback. La API key nunca vive en el `.link` fuente ni en el compilador
+> -- se lee de `ANTHROPIC_API_KEY` en el entorno del proceso que corre
+> `linkc serve`/`linkc test`, exactamente como cualquier programa en
+> cualquier lenguaje lee sus secretos en tiempo de ejecución. Sin esa
+> variable configurada, `infer(...)` no falla el proceso: devuelve
+> `Result.Err { error: LlmError.ProviderError { ... } }`, un valor que el
+> `.link` que lo llamó puede `match`ear.
 
 `infer<T>()` es una llamada de biblioteca especial (no una palabra clave
 nueva) que fuerza al modelo a devolver una instancia estructurada de `T`.
@@ -257,6 +263,20 @@ Reglas:
 - Sin un tipo esperado conocido (ej. `let x = infer(prompt);` sin
   anotación), es un error de compilación explícito, no una inferencia
   silenciosa de `Dynamic`.
+
+#### Configuración (variables de entorno del servidor)
+
+| Variable | Requerida | Default |
+| :--- | :--- | :--- |
+| `ANTHROPIC_API_KEY` | Sí -- sin ella, cada `infer(...)` devuelve `Result.Err { LlmError.ProviderError }` | — |
+| `LINK_LLM_BASE_URL` | No | `https://api.anthropic.com` |
+| `LINK_LLM_MODEL` | No | `claude-sonnet-5` |
+
+`LINK_LLM_BASE_URL` existe para poder apuntar a un proxy propio o a un
+servidor de pruebas -- es lo que la propia suite de tests del compilador usa
+para verificar el circuito completo (schema, request, reintento, parseo)
+contra un servidor local, sin tocar la red real ni gastar una sola llamada
+de verdad.
 
 ---
 

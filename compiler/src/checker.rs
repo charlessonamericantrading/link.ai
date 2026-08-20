@@ -428,6 +428,15 @@ pub struct Checker {
     /// checker mismo) que no pueden pasar `&mut self` sin una
     /// reestructuración mucho más grande de la que este bug amerita.
     resolving_types: std::cell::RefCell<HashSet<String>>,
+    /// Span de cada llamada `infer(prompt)` -> el `T` resuelto contra el
+    /// que se verificó (Bloque C). El intérprete es UNTYPED en runtime --
+    /// no tiene forma de saber qué struct forzarle al modelo sin esto. Se
+    /// llena en `check_infer_call` (el único lugar que YA calcula `T` a
+    /// partir del `expected`) y lo consulta `runtime/llm.rs` por el mismo
+    /// `Span` que trae el `Spanned<Expr>` que está evaluando -- ningún
+    /// cambio de firma en `eval_expr` para esto, que hubiera significado
+    /// tocar cada uno de sus ~30 sitios de llamada recursiva.
+    pub(crate) infer_types: std::cell::RefCell<HashMap<Span, Type>>,
 }
 
 impl Checker {
@@ -450,6 +459,7 @@ impl Checker {
             hover_target: None,
             hover_result: std::cell::RefCell::new(None),
             resolving_types: std::cell::RefCell::new(HashSet::new()),
+            infer_types: std::cell::RefCell::new(HashMap::new()),
         };
         let mut errors = Vec::new();
 
@@ -1600,7 +1610,7 @@ impl Checker {
     /// (una sub-expresión que falló primero) queda con SU span, más preciso,
     /// nunca lo pisa este nivel más externo (`with_span`, primer stamp gana).
     fn check_expr(&self, e: &Spanned<Expr>, expected: &Type, env: &Env) -> Result<(), CheckError> {
-        let result = self.check_expr_inner(&e.node, expected, env).map_err(|ce| ce.with_span(e.span));
+        let result = self.check_expr_inner(&e.node, e.span, expected, env).map_err(|ce| ce.with_span(e.span));
         // Hover (GRAMMAR.md §3.24): en modo CHEQUEO (if/match/closure/...,
         // ver check_expr_inner) no hay un tipo SINTETIZADO propio -- pero
         // si el chequeo tuvo éxito, `expected` es, por construcción, un
@@ -1628,7 +1638,7 @@ impl Checker {
         result
     }
 
-    fn check_expr_inner(&self, e: &Expr, expected: &Type, env: &Env) -> Result<(), CheckError> {
+    fn check_expr_inner(&self, e: &Expr, span: Span, expected: &Type, env: &Env) -> Result<(), CheckError> {
         match e {
             Expr::Match { scrutinee, arms } => self.check_match(scrutinee, arms, expected, env),
             // if/else es de modo chequeo, igual que match (GRAMMAR.md §3.7):
@@ -1652,7 +1662,7 @@ impl Checker {
                     && !env.contains_key("infer")
                     && !self.fns.contains_key("infer") =>
             {
-                self.check_infer_call(args, expected, env)
+                self.check_infer_call(span, args, expected, env)
             }
             // Construcción de un type/enum genérico DECLARADO POR EL USUARIO
             // (GRAMMAR.md §3.6) -- igual que Result, no se puede sintetizar
@@ -1782,7 +1792,7 @@ impl Checker {
     /// para un valor no-objeto es un caso distinto (necesitaría envolverlo,
     /// ej. `{"result": <valor>}`) que no vale la pena resolver sin un caso
     /// de uso real todavía.
-    fn check_infer_call(&self, args: &[Spanned<Expr>], expected: &Type, env: &Env) -> Result<(), CheckError> {
+    fn check_infer_call(&self, span: Span, args: &[Spanned<Expr>], expected: &Type, env: &Env) -> Result<(), CheckError> {
         let Type::ResultOf(ok_ty, err_ty) = expected else {
             return Err(err(format!(
                 "'infer(...)' produce Result<T, LlmError> -- se usó donde se esperaba {expected:?}"
@@ -1801,7 +1811,12 @@ impl Checker {
         let [prompt] = args else {
             return Err(err("'infer(...)' toma exactamente 1 argumento: infer(prompt: String)"));
         };
-        self.check_expr(prompt, &Type::String, env)
+        self.check_expr(prompt, &Type::String, env)?;
+        // Registrado DESPUÉS de que todo lo de arriba pasó -- si esta
+        // llamada en particular no es válida, no hay ningún `T` real que
+        // el runtime deba conocer para ese span.
+        self.infer_types.borrow_mut().insert(span, ok_ty.as_ref().clone());
+        Ok(())
     }
 
     fn check_single_field(

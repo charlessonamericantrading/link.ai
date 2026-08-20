@@ -23,5 +23,5 @@ serde = { version = "1.0", features = ["derive"] }
 wasm-encoder = "0.200"
 rusqlite = { version = "0.40", features = ["bundled"] }
 sha2 = "0.10"
-ureq = { version = "2.9", default-features = false }
+ureq = { version = "2.9", default-features = false, features = ["tls", "gzip", "json"] }
 base64 = "0.22"

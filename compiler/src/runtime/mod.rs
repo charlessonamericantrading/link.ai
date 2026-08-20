@@ -4,6 +4,7 @@
 // (PLAN.md §4) — esto solo alcanza para que la demo E2E responda de verdad.
 
 pub mod db;
+mod llm;
 pub mod postgres;
 pub mod server;
 pub mod session;
@@ -457,19 +458,24 @@ pub(crate) fn eval_expr(
                         };
                         return Err(err(msg));
                     }
-                    // `infer<T>()` (Bloque C) ya tipa y verifica capacidades
-                    // (ver checker.rs::check_infer_call, effects.rs::Cap::Llm)
-                    // -- la llamada real a un proveedor de LLM todavía no
-                    // está implementada acá. Sin este caso, un programa que
-                    // compila perfecto caería al camino de "variable no
-                    // declarada: 'infer'" de más abajo, un mensaje que
-                    // contradice al propio compilador (SÍ la declaró, para
-                    // eso existe el chequeo especial). Error honesto en vez
-                    // de esa confusión, hasta que la ejecución real exista.
+                    // `infer<T>()` (Bloque C) -- el intérprete es UNTYPED en
+                    // runtime, así que `T` no sale de ningún valor evaluado
+                    // acá: sale de `checker.infer_types`, la tabla que
+                    // `check_infer_call` llenó por SPAN durante el chequeo
+                    // (ver la doc de ese campo en checker.rs). `e.span` es
+                    // el span de ESTA llamada puntual a `infer(...)`, el
+                    // mismo que el checker usó como clave.
                     if name == "infer" {
-                        return Err(err(
-                            "'infer(...)' todavía no tiene una implementación de runtime -- tipa y verifica capacidades correctamente, pero ejecutarlo con 'linkc test'/'linkc serve' no está soportado todavía",
-                        ));
+                        let target_ty = checker.infer_types.borrow().get(&e.span).cloned().ok_or_else(|| {
+                            err("infer<T>() interno: no se encontró el tipo resuelto para esta llamada (bug -- el checker debería haberlo registrado)")
+                        })?;
+                        let arg_vs = eval_args(args, env, db, fns, checker, sessions, current_token, step_budget)?;
+                        let prompt = match arg_vs.first() {
+                            Some(Value::Str(s)) => s.as_str(),
+                            _ => return Err(err("'infer(...)' requiere un argumento String (prompt)")),
+                        };
+                        let config = llm::LlmConfig::from_env();
+                        return llm::call_infer(prompt, &target_ty, checker, config.as_ref());
                     }
                 }
             }
@@ -1507,8 +1513,18 @@ pub fn invoke_rpc_with_sessions(
     // para los patrones de narrowing. El programa ya fue chequeado antes de
     // llegar acá (main.rs::load_and_check), así que no puede traer errores
     // de símbolos; aun así se propagan en vez de ignorarse.
-    let (checker, symbol_errors) = crate::checker::Checker::build_symbols(program);
-    if let Some(e) = symbol_errors.into_iter().next() {
+    //
+    // `check_program_full` (la pasada COMPLETA, no solo `build_symbols`) a
+    // propósito, aunque re-chequee un programa ya sabido válido en cada
+    // request: es el único lugar donde `check_infer_call` corre y llena
+    // `Checker::infer_types` (Bloque C, `infer<T>()`) -- con solo
+    // `build_symbols`, esa tabla queda vacía y CUALQUIER `infer(...)` en un
+    // `rpc` real servido por `linkc serve` fallaba con "no se encontró el
+    // tipo resuelto" (bug real, encontrado probando el circuito completo
+    // -- `linkc serve` de verdad + servidor mock + cliente HTTP real -- no
+    // solo con tests unitarios que construían su propio `Checker` a mano).
+    let (checker, check_errors) = crate::checker::Checker::check_program_full(program, &[]);
+    if let Some(e) = check_errors.into_iter().next() {
         return Err(err(format!("programa inválido: {e}")));
     }
 
@@ -2348,9 +2364,9 @@ mod tests {
             type Post = { id: Int, title: String }
             type Comment = { id: Int, body: String }
             db { posts: Post[], comments: Comment[] }
-            fn newPost(title: String) -> Post { db.posts.insert(Post { title: title }) }
-            fn newComment(body: String) -> Comment { db.comments.insert(Comment { body: body }) }
-            service S {
+            fn newPost(title: String) -> Post { db.posts.insert(Post { id: 0, title: title }) }
+            fn newComment(body: String) -> Comment { db.comments.insert(Comment { id: 0, body: body }) }
+            service S with Db {
                 rpc addPost(title: String) -> Post { newPost(title) }
                 rpc addComment(body: String) -> Comment { newComment(body) }
                 rpc allPosts() -> Post[] { db.posts.all() }
@@ -2460,7 +2476,7 @@ mod tests {
             r#"
             type User = { id: Int, name: String }
             db { users: User[] }
-            service Users {
+            service Users with Db {
                 stream watchAll() -> User { db.users.all() }
             }
         "#,
@@ -2904,7 +2920,7 @@ mod tests {
             r#"
             type Item = { id: Int, price: Int }
             db { items: Item[] }
-            service S {
+            service S with Db {
                 rpc all() -> Item[] { db.items.all() }
             }
         "#,
@@ -2955,7 +2971,7 @@ mod tests {
         let program = program_from(
             r#"
             enum Role { Admin, Member }
-            service S {
+            service S with Auth {
                 rpc login() -> String { auth.createSession(Role.Admin {}) }
             }
         "#,
@@ -2971,7 +2987,7 @@ mod tests {
     fn destroy_session_removes_the_current_token_from_the_store() {
         let program = program_from(
             r#"
-            service S {
+            service S with Auth {
                 rpc logout() -> Void { auth.destroySession() }
             }
         "#,
@@ -2990,7 +3006,7 @@ mod tests {
         // es un error real si pasa -- no-op silencioso.
         let program = program_from(
             r#"
-            service S {
+            service S with Auth {
                 rpc logout() -> Void { auth.destroySession() }
             }
         "#,
@@ -3123,7 +3139,7 @@ mod tests {
             type Item = { id: Int, name: String }
             type NewItem = { name: String }
             db { items: Item[] }
-            service S {
+            service S with Db {
                 rpc add(name: String) -> Item { db.items.insert(NewItem { name: name }) }
             }
         "#,
@@ -3189,7 +3205,7 @@ mod tests {
             }
             type NewItem = { name: String, hint?: String, note: String?, tag?: String? }
             db { items: Item[] }
-            service S {
+            service S with Db {
                 rpc add(x: NewItem) -> Item { db.items.insert(x) }
                 rpc get(id: Int) -> Item? { db.items.find(id) }
             }
@@ -3255,7 +3271,7 @@ mod tests {
         enum Role { Admin, Guest }
         type User = { id: Int, name: String, role: Role }
         db { users: User[] }
-        service Users {
+        service Users with Db {
           rpc seed() -> Void {
             db.users.insert(User { id: 0, name: "AdminUser", role: Role.Admin {} });
             db.users.insert(User { id: 0, name: "GuestUser1", role: Role.Guest {} });
@@ -3407,35 +3423,16 @@ mod tests {
         assert!(summary.failed[1].1.contains("algo exploto"));
     }
 
-    /// `infer<T>()` (Bloque C) ya tipa y verifica capacidades
-    /// (checker.rs::check_infer_call) -- ejecutarlo todavía no. Sin este
-    /// caso especial, un programa que compila perfecto caería a "variable
-    /// no declarada: 'infer'" acá, un mensaje que se contradice con lo que
-    /// el propio compilador ya sabe sobre 'infer'. Verifica el error
-    /// honesto en su lugar, no que la llamada real funcione (no la hace
-    /// todavía).
-    #[test]
-    fn infer_da_un_error_de_runtime_honesto_no_variable_no_declarada() {
-        let code = r#"
-        type Triage = { priority: String }
-        service Support with Llm {
-            rpc triage(t: String) -> Result<Triage, LlmError> { infer(t) }
-        }
-        test "usa infer" {
-            let r = Support.triage("algo urgente");
-            assert(true);
-        }
-        "#;
-        let program = crate::parser::parse(crate::lexer::tokenize(code).unwrap()).unwrap();
-        let summary = run_program_tests(&program).expect("ejecucion de tests");
-        assert_eq!(summary.failed.len(), 1);
-        assert!(
-            summary.failed[0].1.contains("implementación de runtime"),
-            "{}",
-            summary.failed[0].1
-        );
-        assert!(!summary.failed[0].1.contains("no declarada"), "{}", summary.failed[0].1);
-    }
+    // `infer<T>()` (Bloque C) SE PROBÓ EN `runtime/llm.rs`, no acá --
+    // `llm::call_infer` toma su `LlmConfig` como parámetro explícito
+    // (nunca lee `std::env::var` directo), así que esos tests son
+    // herméticos con un servidor mock local. Un test que pasara por ACÁ
+    // (`run_program_tests` -> `eval_expr` -> `LlmConfig::from_env()`)
+    // recogería una `ANTHROPIC_API_KEY` REAL si el proceso de `cargo test`
+    // corre en un entorno que la tiene configurada (pasa en esta misma
+    // sesión) -- e intentaría una llamada de red real a un proveedor de
+    // pago durante la suite de tests, exactamente lo que este diseño
+    // existe para evitar.
 
     #[test]
     fn math_and_crypto_and_string_methods_work_in_runtime() {
