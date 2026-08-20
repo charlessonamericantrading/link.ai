@@ -3,6 +3,7 @@ name = "linkc"
 version = "1.0.0"
 edition = "2021"
 default-run = "linkc"
+license = "MIT"
 
 [lib]
 name = "linkc"

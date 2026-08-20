@@ -4,6 +4,7 @@
   "description": "Soporte oficial del lenguaje Link.ai: sintaxis, componentes UI, agentes MCP y LSP de alta precisión",
   "version": "1.1.0",
   "publisher": "link-lang",
+  "license": "MIT",
   "engines": {
     "vscode": "^1.75.0"
   },
