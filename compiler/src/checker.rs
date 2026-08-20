@@ -1711,6 +1711,22 @@ impl Checker {
             Expr::StructLit { name, variant: Some(v), fields } if name == "Result" => {
                 self.check_result_lit(v, fields, expected, env)
             }
+            // `Patch<T>` (GRAMMAR.md §3.4) -- ANTES de esta rama, un
+            // literal como `Lead { status: status }` para `applyPatch`
+            // caía al fallback genérico (sintetizar y verificar subtipado),
+            // y `Expr::StructLit` en modo SÍNTESIS siempre exige TODOS los
+            // campos del tipo declarado (bug real, no solo un gap:
+            // encontrado corriendo `ai_crm_showcase.link` de verdad contra
+            // el binario -- `applyPatch` con un `Lead {..}` completo de
+            // placeholders vacíos por los campos que no cambiaban BORRABA
+            // esos campos en la fila real, porque `db.rs::applyPatch` SÍ
+            // hace un merge parcial correcto: aplica exactamente los
+            // campos que el `Value::Struct` runtime trae, ni uno más. El
+            // checker era el único eslabón que no dejaba escribir un
+            // literal con menos campos que el tipo completo).
+            Expr::StructLit { variant: None, fields, .. } if matches!(expected, Type::PatchOf(_)) => {
+                self.check_patch_lit(fields, expected, env)
+            }
             // `infer(prompt)` (Bloque C) -- mismo criterio que `Result.Ok{..}`
             // arriba: sin scrutinee del que sintetizar, necesita el `expected`
             // ya conocido (acá, `Result<T, LlmError>`) para saber contra qué
@@ -3233,6 +3249,39 @@ impl Checker {
     /// ver ts_emit.rs). `validate_db_element_type` ya garantizó que 'id'
     /// existe al procesar `Item::Db` -- el chequeo acá es una segunda
     /// defensa, no la única.
+    /// `Patch<T> { campo: valor, ... }` -- a diferencia de un struct literal
+    /// normal (`check_expr_inner`'s fallback, vía síntesis), acá CUALQUIER
+    /// subconjunto de campos es válido, incluido el vacío (`Patch<T> {}`,
+    /// "no cambiar nada" -- `db.rs::applyPatch` ya lo maneja: sin
+    /// `set_clauses`, solo reconsulta la fila tal cual está). `id` está
+    /// explícitamente prohibido: nunca es escribible (`db.rs` lo descarta
+    /// en runtime de todos modos, pero dejarlo pasar en el checker
+    /// sugeriría que hace algo, cuando en la práctica se ignora en
+    /// silencio -- mejor rechazarlo acá, temprano y claro).
+    fn check_patch_lit(&self, fields: &[(String, Spanned<Expr>)], expected: &Type, env: &Env) -> Result<(), CheckError> {
+        let Type::PatchOf(inner) = expected else {
+            return Err(err(format!("se esperaba {expected:?}, no un Patch<T>")));
+        };
+        let Type::Struct { fields: struct_fields, .. } = inner.as_ref() else {
+            return Err(err("Patch<T> requiere que T sea un struct"));
+        };
+        for (name, value) in fields {
+            if name == "id" {
+                return Err(err("'id' no se puede fijar con un Patch<T> -- nunca es escribible (GRAMMAR.md §3.4)").with_span(value.span));
+            }
+            let Some(field_ty) = struct_fields.iter().find(|f| &f.name == name) else {
+                let candidates: Vec<&str> = struct_fields.iter().map(|f| f.name.as_str()).collect();
+                let msg = match find_best_suggestion(name, candidates) {
+                    Some(sug) => format!("'{name}' no es un campo de este tipo -- ¿quisiste decir '{sug}'?"),
+                    None => format!("'{name}' no es un campo de este tipo"),
+                };
+                return Err(err(msg).with_span(value.span));
+            };
+            self.check_expr(value, &field_ty.ty, env)?;
+        }
+        Ok(())
+    }
+
     fn omit_id_field(&self, element_ty: &Type) -> Result<Type, CheckError> {
         let Type::Struct { fields, .. } = element_ty else {
             return Err(err("una colección de 'db' debe resolver a un struct"));
@@ -3365,6 +3414,70 @@ mod tests {
         let program = parse(tokens).unwrap_or_else(|e| panic!("{e:?}"));
         let offset = src.find(needle).unwrap_or_else(|| panic!("'{needle}' no aparece en el source de prueba: {src}"));
         Checker::hover_type_at(&program, offset)
+    }
+
+    // ---- Patch<T> { campo: valor, ... } (literal parcial) ----
+    //
+    // Encontrado corriendo `ai_crm_showcase.link` de verdad contra el
+    // binario (linkc serve + curl real, no solo tests): `applyPatch` con
+    // un struct LITERAL COMPLETO -- la única forma que compilaba antes de
+    // esto -- ponía "" en los campos que el autor no quería tocar, y
+    // `db.rs::applyPatch` (que sí hace un merge parcial correcto) aplicaba
+    // esos vacíos de verdad, borrando datos reales en cada llamada.
+
+    const PATCH_PRELUDE: &str = "type Lead = { id: Int, name: String, status: String }\ndb { leads: Lead[] }\n";
+
+    #[test]
+    fn patch_lit_parcial_tipa() {
+        let src = format!(
+            "{PATCH_PRELUDE}service S with Db {{ rpc f(id: Int, status: String) -> Lead {{ db.leads.applyPatch(id, Lead {{ status: status }}) }} }}"
+        );
+        assert!(check_source(&src).is_ok(), "{:?}", check_source(&src));
+    }
+
+    #[test]
+    fn patch_lit_vacio_tipa() {
+        let src = format!("{PATCH_PRELUDE}service S with Db {{ rpc f(id: Int) -> Lead {{ db.leads.applyPatch(id, Lead {{}}) }} }}");
+        assert!(check_source(&src).is_ok(), "{:?}", check_source(&src));
+    }
+
+    #[test]
+    fn patch_lit_con_id_es_rechazado() {
+        let src = format!(
+            "{PATCH_PRELUDE}service S with Db {{ rpc f(id: Int) -> Lead {{ db.leads.applyPatch(id, Lead {{ id: id }}) }} }}"
+        );
+        let msg = format!("{:?}", check_source(&src).unwrap_err());
+        assert!(msg.contains("nunca es escribible"), "{msg}");
+    }
+
+    #[test]
+    fn patch_lit_con_campo_inexistente_sugiere_el_correcto() {
+        let src = format!(
+            "{PATCH_PRELUDE}service S with Db {{ rpc f(id: Int) -> Lead {{ db.leads.applyPatch(id, Lead {{ statuss: \"x\" }}) }} }}"
+        );
+        let msg = format!("{:?}", check_source(&src).unwrap_err());
+        assert!(msg.contains("quisiste decir 'status'"), "{msg}");
+    }
+
+    /// Un struct literal COMPLETO sigue siendo válido contra `Patch<T>` --
+    /// el fix es aditivo (permite ADEMÁS subconjuntos), no le quita nada a
+    /// lo que ya compilaba.
+    #[test]
+    fn patch_lit_completo_sigue_tipando() {
+        let src = format!(
+            "{PATCH_PRELUDE}service S with Db {{ rpc f(id: Int) -> Lead {{ db.leads.applyPatch(id, Lead {{ name: \"x\", status: \"y\" }}) }} }}"
+        );
+        assert!(check_source(&src).is_ok(), "{:?}", check_source(&src));
+    }
+
+    /// Fuera de la posición de `applyPatch` (`expected` no es `Patch<T>`),
+    /// un literal parcial sigue rechazado -- este fix no afloja la regla
+    /// general de construcción de structs, solo la levanta puntualmente
+    /// para `Patch<T>`.
+    #[test]
+    fn literal_parcial_fuera_de_patch_sigue_rechazado() {
+        let src = format!("{PATCH_PRELUDE}fn f() -> Lead {{ Lead {{ status: \"x\" }} }}");
+        assert!(check_source(&src).is_err());
     }
 
     // ---- parallel { ... } (Bloque B v0, concurrencia acotada) ----

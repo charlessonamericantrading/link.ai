@@ -28,7 +28,7 @@ service TaskService with Db {
     }
 
     rpc toggle(id: Int, completed: Bool) -> Task {
-        db.tasks.applyPatch(id, Task { id: id, title: "", completed: completed, createdAt: now() })
+        db.tasks.applyPatch(id, Task { completed: completed })
     }
 
     rpc remove(id: Int) -> Bool {

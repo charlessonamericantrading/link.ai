@@ -58,14 +58,7 @@ service StoreService with Db {
             let p = matching[0];
             if p.stock >= quantity {
                 let total = p.price * quantity.toFloat();
-                db.products.applyPatch(productId, Product {
-                    id: productId,
-                    name: p.name,
-                    price: p.price,
-                    stock: p.stock - quantity,
-                    category: p.category,
-                    createdAt: p.createdAt,
-                });
+                db.products.applyPatch(productId, Product { stock: p.stock - quantity });
                 db.orders.insert(Order {
                     id: 0,
                     productId: productId,

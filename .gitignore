@@ -16,6 +16,12 @@ gen/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+# `linkc serve <archivo.link> <puerto>` crea <archivo>.db al lado del
+# fuente (GRAMMAR.md §3.17) -- distinto de *.sqlite de arriba, que nunca
+# es el nombre real que usa el servidor.
+*.db
+*.db-wal
+*.db-shm
 
 # OS generated files
 .DS_Store

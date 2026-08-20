@@ -3723,4 +3723,37 @@ mod tests {
         assert_eq!(summary.failed.len(), 1, "{:?}", summary.failed);
         assert!(summary.failed[0].1.contains("'parallel'"), "{:?}", summary.failed[0].1);
     }
+
+    /// El bug real que motivó `check_patch_lit` (checker.rs): probando
+    /// `ai_crm_showcase.link` de verdad contra `linkc serve` + curl, un
+    /// `applyPatch` con un struct completo de placeholders vacíos por los
+    /// campos sin cambiar los BORRABA en la fila real. Este test fija el
+    /// comportamiento correcto al nivel del intérprete: un patch parcial
+    /// (`Lead { status: status }`, ahora posible gracias al checker) deja
+    /// `name`/`company` intactos.
+    #[test]
+    fn apply_patch_parcial_no_borra_los_campos_que_no_toca() {
+        let code = r#"
+        type Lead = { id: Int, name: String, company: String, status: String }
+        db { leads: Lead[] }
+        service S with Db {
+            rpc create(name: String, company: String) -> Lead {
+                db.leads.insert(Lead { id: 0, name: name, company: company, status: "New" })
+            }
+            rpc updateStatus(id: Int, status: String) -> Lead {
+                db.leads.applyPatch(id, Lead { status: status })
+            }
+        }
+        test "el patch parcial preserva name y company" {
+            let lead = S.create("Ada Lovelace", "Analytical Engines Inc");
+            let updated = S.updateStatus(lead.id, "Qualified");
+            assert(updated.status == "Qualified");
+            assert(updated.name == "Ada Lovelace", "name no deberia borrarse: " + updated.name);
+            assert(updated.company == "Analytical Engines Inc", "company no deberia borrarse: " + updated.company);
+        }
+        "#;
+        let program = crate::parser::parse(crate::lexer::tokenize(code).unwrap()).unwrap();
+        let summary = run_program_tests(&program).expect("ejecucion de tests");
+        assert_eq!(summary.passed, 1, "{:?}", summary.failed);
+    }
 }

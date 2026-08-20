@@ -67,16 +67,7 @@ service CrmService with Db {
     }
 
     rpc updateStatus(id: Int, status: LeadStatus) -> Lead {
-        db.leads.applyPatch(id, Lead {
-            id: id,
-            name: "",
-            company: "",
-            email: "",
-            value: 0.0,
-            status: status,
-            score: 0,
-            createdAt: now(),
-        })
+        db.leads.applyPatch(id, Lead { status: status })
     }
 
     rpc logActivity(leadId: Int, action: String, agentName: String) -> Activity {
