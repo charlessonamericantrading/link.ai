@@ -634,6 +634,7 @@ enum Root {
     Auth,
     Http,
     Crypto,
+    Env,
     /// Cualquier otra cosa: un valor ordinario, sin capacidades.
     Other,
 }
@@ -645,6 +646,7 @@ impl Root {
             Root::Auth => Receiver::Auth,
             Root::Http => Receiver::Http,
             Root::Crypto => Receiver::Crypto,
+            Root::Env => Receiver::Env,
             Root::Db | Root::Other => Receiver::Pure,
         }
     }
@@ -730,6 +732,7 @@ impl<'a> Walker<'a> {
                     "auth" => Root::Auth,
                     "http" => Root::Http,
                     "crypto" => Root::Crypto,
+                    "env" => Root::Env,
                     _ => Root::Other,
                 }
             }
@@ -1191,6 +1194,18 @@ service S with Llm {
         );
         let node = NodeId::Rpc { service: "S".into(), member: "triage".into() };
         assert_eq!(t.required(&node), CapSet::from([Cap::Llm]));
+    }
+
+    #[test]
+    fn env_get_secret_marca_env_secret() {
+        let t = infer(r#"fn f() -> String? { env.getSecret("X") }"#);
+        assert_eq!(t.required(&NodeId::Fn("f".into())), CapSet::from([Cap::Env(crate::effects::EnvOp::Secret)]));
+    }
+
+    #[test]
+    fn env_get_public_marca_env_public() {
+        let t = infer(r#"fn f() -> String? { env.getPublic("X") }"#);
+        assert_eq!(t.required(&NodeId::Fn("f".into())), CapSet::from([Cap::Env(crate::effects::EnvOp::Public)]));
     }
 
     #[test]

@@ -88,6 +88,8 @@ pub enum Value {
     Json,
     /// Marcador interno para el módulo `base64`
     Base64,
+    /// Marcador interno para el módulo `env` (SPEC.md §2)
+    Env,
     BoundMethod(Box<Value>, String),
     /// Una `fn` de nivel superior referenciada POR NOMBRE, ej. `let g = add_one;`
     /// (GRAMMAR.md §3.10). Es una REFERENCIA a función (como un `fn` pointer
@@ -169,6 +171,7 @@ impl std::fmt::Debug for Value {
             Value::Http => write!(f, "Http"),
             Value::Json => write!(f, "Json"),
             Value::Base64 => write!(f, "Base64"),
+            Value::Env => write!(f, "Env"),
             Value::BoundMethod(recv, method) => f.debug_tuple("BoundMethod").field(recv).field(method).finish(),
             Value::FnRef(name) => f.debug_tuple("FnRef").field(name).finish(),
             // A propósito NO imprime `captured_env` -- podría ser cíclico
@@ -373,6 +376,9 @@ pub(crate) fn eval_expr(
             if name == "base64" {
                 return Ok(Value::Base64);
             }
+            if name == "env" {
+                return Ok(Value::Env);
+            }
             // Un `const` de nivel superior: su valor es siempre un literal
             // (el checker lo exige), así que evaluarlo en un env vacío no
             // depende de nada del scope actual.
@@ -409,7 +415,7 @@ pub(crate) fn eval_expr(
                     .map(|(_, v)| v)
                     .unwrap_or(Value::Null)),
                 Value::Db => Ok(Value::DbCollection(field.clone())),
-                Value::Service(_) | Value::DbCollection(_) | Value::List(_) | Value::Int(_) | Value::Int64(_) | Value::Float(_) | Value::Str(_) | Value::Timestamp(_) | Value::Auth | Value::Math | Value::Crypto | Value::Http | Value::Json | Value::Base64 => {
+                Value::Service(_) | Value::DbCollection(_) | Value::List(_) | Value::Int(_) | Value::Int64(_) | Value::Float(_) | Value::Str(_) | Value::Timestamp(_) | Value::Auth | Value::Math | Value::Crypto | Value::Http | Value::Json | Value::Base64 | Value::Env => {
                     Ok(Value::BoundMethod(Box::new(base_v), field.clone()))
                 }
                 other => Err(err(format!("no se puede acceder al campo '{field}' sobre {other:?}"))),
@@ -1301,6 +1307,24 @@ fn call_method(
             }
             other => Err(err(format!("método desconocido sobre base64: '{other}'"))),
         },
+        // `getSecret`/`getPublic` hacen exactamente lo mismo en runtime
+        // (`std::env::var`) -- la diferencia entre las dos NO es de
+        // comportamiento acá, es enteramente de qué capacidad exige cada
+        // una (`effects.rs::Cap::Env`), verificada en tiempo de compilación
+        // antes de que este código corra. Devuelven `Optional`, no un error,
+        // cuando la variable no está seteada: falta de configuración en el
+        // deploy es una condición esperable en runtime, no un bug -- mismo
+        // criterio que `db.<col>.find(id)` devolviendo `null`.
+        Value::Env => match method {
+            "getSecret" | "getPublic" => {
+                let name = match args.first() {
+                    Some(Value::Str(s)) => s,
+                    _ => return Err(err(format!("env.{method} requiere un argumento String (name)"))),
+                };
+                Ok(std::env::var(name).map(Value::Str).unwrap_or(Value::Null))
+            }
+            other => Err(err(format!("método desconocido sobre env: '{other}'"))),
+        },
         Value::Http => match method {
             "get" => {
                 let url = match args.first() {
@@ -1977,7 +2001,7 @@ pub fn value_to_json(v: &Value, simple_enums: &std::collections::HashSet<String>
         }
         // Salvaguarda: estos marcadores son internos del intérprete y nunca
         // deberían ser el resultado final de un rpc (ver eval_expr::Call).
-        Value::Db | Value::DbCollection(_) | Value::Auth | Value::Service(_) | Value::Math | Value::Crypto | Value::Http | Value::Json | Value::Base64 | Value::BoundMethod(_, _) | Value::FnRef(_) | Value::Closure(..) => {
+        Value::Db | Value::DbCollection(_) | Value::Auth | Value::Service(_) | Value::Math | Value::Crypto | Value::Http | Value::Json | Value::Base64 | Value::Env | Value::BoundMethod(_, _) | Value::FnRef(_) | Value::Closure(..) => {
             serde_json::Value::Null
         }
     }
@@ -3500,5 +3524,68 @@ mod tests {
         let summary = run_program_tests(&program).expect("ejecucion de tests stdlib");
         assert_eq!(summary.total, 1);
         assert_eq!(summary.passed, 1, "todos los asserts de stdlib debieron pasar");
+    }
+
+    // ---- env.getSecret / env.getPublic (SPEC.md §2) ----
+    //
+    // Nombres de variable ÚNICOS por test (con el nombre del test adentro),
+    // no genéricos como "TEST_VAR") a propósito: `cargo test` corre en
+    // paralelo por default, y `std::env::set_var`/`remove_var` mutan el
+    // entorno del PROCESO entero -- dos tests que usaran el mismo nombre
+    // correrían la misma carrera que ya se documentó para
+    // `ANTHROPIC_API_KEY` en `runtime/llm.rs`. Con un nombre exclusivo de
+    // cada test, no hay ninguna variable compartida que pueda pisarse.
+
+    #[test]
+    fn env_get_public_lee_una_variable_real_del_proceso() {
+        std::env::set_var("LINK_TEST_ENV_GET_PUBLIC_REAL", "modo-demo");
+        let code = r#"
+        service S with Env {
+            rpc f() -> String? { env.getPublic("LINK_TEST_ENV_GET_PUBLIC_REAL") }
+        }
+        test "lee la variable" {
+            assert(S.f() == "modo-demo");
+        }
+        "#;
+        let program = crate::parser::parse(crate::lexer::tokenize(code).unwrap()).unwrap();
+        let summary = run_program_tests(&program).expect("ejecucion de tests");
+        std::env::remove_var("LINK_TEST_ENV_GET_PUBLIC_REAL");
+        assert_eq!(summary.passed, 1, "{:?}", summary.failed);
+    }
+
+    #[test]
+    fn env_get_secret_lee_una_variable_real_del_proceso() {
+        std::env::set_var("LINK_TEST_ENV_GET_SECRET_REAL", "sk-lo-que-sea");
+        let code = r#"
+        service S with Env {
+            rpc f() -> String? { env.getSecret("LINK_TEST_ENV_GET_SECRET_REAL") }
+        }
+        test "lee el secreto" {
+            assert(S.f() == "sk-lo-que-sea");
+        }
+        "#;
+        let program = crate::parser::parse(crate::lexer::tokenize(code).unwrap()).unwrap();
+        let summary = run_program_tests(&program).expect("ejecucion de tests");
+        std::env::remove_var("LINK_TEST_ENV_GET_SECRET_REAL");
+        assert_eq!(summary.passed, 1, "{:?}", summary.failed);
+    }
+
+    /// Sin la variable seteada, el resultado es `null` (`Optional`) -- no
+    /// un error, ni un panic. Configuración faltante en el deploy es una
+    /// condición esperable, no un bug del programa.
+    #[test]
+    fn env_get_public_sin_la_variable_seteada_da_null() {
+        std::env::remove_var("LINK_TEST_ENV_GET_PUBLIC_ABSENTE");
+        let code = r#"
+        service S with Env {
+            rpc f() -> String? { env.getPublic("LINK_TEST_ENV_GET_PUBLIC_ABSENTE") }
+        }
+        test "sin configurar" {
+            assert(S.f() == null);
+        }
+        "#;
+        let program = crate::parser::parse(crate::lexer::tokenize(code).unwrap()).unwrap();
+        let summary = run_program_tests(&program).expect("ejecucion de tests");
+        assert_eq!(summary.passed, 1, "{:?}", summary.failed);
     }
 }

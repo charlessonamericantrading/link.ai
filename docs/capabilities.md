@@ -26,7 +26,7 @@ Las capacidades se declaran por **grupo** (`with Db`) y se requieren por **opera
 | :--- | :--- | :--- |
 | `Db` | `read`, `write`, `subscribe` | `db.<col>.all/find/findWhere/count`, `insert/applyPatch/delete/deleteWhere`, `subscribe` |
 | `Net` | `fetch`, `listen` | `http.get`, `http.post` |
-| `Env` | `getPublic`, `getSecret` | *(reservado)* |
+| `Env` | `getPublic`, `getSecret` | `env.getPublic(name)`, `env.getSecret(name)` -- `String?`, lee `std::env::var` en el proceso del servidor |
 | `Fs` | `read`, `write` | *(reservado)* |
 | `Auth` | — | `auth.createSession`, `auth.destroySession` |
 | `Dom` | — | tener `state` o `onMount` en un `component` |

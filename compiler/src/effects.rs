@@ -348,6 +348,8 @@ pub enum Receiver {
     Http,
     /// `crypto`
     Crypto,
+    /// `env`
+    Env,
     /// `math`, `json`, `base64` y cualquier valor ordinario (String, Int,
     /// List, struct...). Agrupados porque comparten la única propiedad que
     /// importa acá: ninguno de sus métodos tiene efectos.
@@ -409,6 +411,15 @@ pub fn effect_of_method(recv: Receiver, method: &str) -> CapSet {
             // entropía pura.
             "hashPassword" | "randomToken" | "uuid" => {
                 set.insert(Cap::Random);
+            }
+            _ => {}
+        },
+        Receiver::Env => match method {
+            "getSecret" => {
+                set.insert(Cap::Env(EnvOp::Secret));
+            }
+            "getPublic" => {
+                set.insert(Cap::Env(EnvOp::Public));
             }
             _ => {}
         },
@@ -550,6 +561,19 @@ mod tests {
         assert_eq!(effect_of_free_fn("now"), CapSet::from([Cap::Time]));
         assert!(effect_of_free_fn("assert").is_empty());
         assert!(effect_of_free_fn("panic").is_empty());
+    }
+
+    #[test]
+    fn env_get_secret_y_get_public_se_distinguen() {
+        assert_eq!(effect_of_method(Receiver::Env, "getSecret"), CapSet::from([Cap::Env(EnvOp::Secret)]));
+        assert_eq!(effect_of_method(Receiver::Env, "getPublic"), CapSet::from([Cap::Env(EnvOp::Public)]));
+    }
+
+    #[test]
+    fn env_get_secret_prohibido_en_browser_get_public_permitido() {
+        assert!(!is_op_allowed(Target::Browser, Cap::Env(EnvOp::Secret)));
+        assert!(is_op_allowed(Target::Browser, Cap::Env(EnvOp::Public)));
+        assert!(is_op_allowed(Target::Server, Cap::Env(EnvOp::Secret)));
     }
 
     #[test]

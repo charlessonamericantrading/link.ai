@@ -113,6 +113,10 @@ pub enum Type {
     Json,
     /// Tipo interno para el módulo `base64` builtin
     Base64,
+    /// Tipo interno para el módulo `env` builtin (SPEC.md §2, capability
+    /// `Env { getSecret, getPublic }`) -- declarada desde la primera
+    /// versión del SPEC pero sin superficie de lenguaje real hasta ahora.
+    Env,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -2334,6 +2334,9 @@ impl Checker {
                 if name == "base64" {
                     return Ok(Type::Base64);
                 }
+                if name == "env" {
+                    return Ok(Type::Env);
+                }
                 if name == "now" {
                     return Ok(Type::Function(vec![], Box::new(Type::Timestamp)));
                 }
@@ -2911,6 +2914,23 @@ impl Checker {
                 self.check_expr(str_arg, &Type::String, env)?;
                 Some(Type::String)
             }
+            // `env.getSecret`/`env.getPublic` (SPEC.md §2) -- `String?`, no
+            // `String`: una variable de entorno ausente es una condición
+            // esperable en runtime (falta configurar el deploy), no un bug,
+            // mismo criterio que `db.<col>.find(id)` devolviendo `T?`.
+            // La diferencia entre las dos NO es de comportamiento (las dos
+            // hacen exactamente lo mismo en runtime.rs) -- es enteramente
+            // de qué capacidad exige cada una (`effects.rs::Receiver::Env`),
+            // que es lo que impide a un `component` leer un secreto aunque
+            // pueda leer config pública (`is_op_allowed`, ya escrito desde
+            // el Bloque A, antes de que este módulo existiera).
+            (Type::Env, "getSecret" | "getPublic") => {
+                let [name_arg] = args else {
+                    return Err(err(format!("'env.{field}' toma exactamente 1 argumento (name: String)")));
+                };
+                self.check_expr(name_arg, &Type::String, env)?;
+                Some(Type::Optional(Box::new(Type::String)))
+            }
             (Type::List(_inner), "join") => {
                 let [sep_arg] = args else {
                     return Err(err("'join' toma exactamente 1 argumento (sep: String)"));
@@ -3286,6 +3306,54 @@ mod tests {
         let program = parse(tokens).unwrap_or_else(|e| panic!("{e:?}"));
         let offset = src.find(needle).unwrap_or_else(|| panic!("'{needle}' no aparece en el source de prueba: {src}"));
         Checker::hover_type_at(&program, offset)
+    }
+
+    // ---- env.getSecret / env.getPublic (SPEC.md §2, capability Env) ----
+
+    #[test]
+    fn env_get_secret_y_get_public_tipan_a_string_opcional() {
+        assert!(check_source(
+            "service S with Env { rpc a() -> String? { env.getSecret(\"X\") } rpc b() -> String? { env.getPublic(\"Y\") } }"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn env_sin_with_env_es_rechazado() {
+        let msg = format!(
+            "{:?}",
+            check_source("service S { rpc f() -> String? { env.getPublic(\"X\") } }").unwrap_err()
+        );
+        assert!(msg.contains("Env"), "{msg}");
+    }
+
+    #[test]
+    fn env_get_secret_no_puede_llamarse_desde_un_component() {
+        let msg = format!(
+            "{:?}",
+            check_source(
+                "component Panel { view { <div>{env.getSecret(\"X\") ?? \"\"}</div> } }"
+            )
+            .unwrap_err()
+        );
+        assert!(msg.contains("browser"), "{msg}");
+    }
+
+    /// `getPublic` SÍ puede llamarse desde un `component` -- es exactamente
+    /// la distinción que `Cap::Env(EnvOp::Public)` vs `Cap::Env(EnvOp::Secret)`
+    /// existe para imponer (ya escrita desde el Bloque A, antes de que
+    /// `env` tuviera superficie de lenguaje real).
+    #[test]
+    fn env_get_public_si_puede_llamarse_desde_un_component() {
+        assert!(check_source(
+            "component Panel with Env { view { <div>{env.getPublic(\"X\") ?? \"\"}</div> } }"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn env_metodo_desconocido_es_rechazado() {
+        assert!(check_source("service S with Env { rpc f() -> String? { env.getWhatever(\"X\") } }").is_err());
     }
 
     // ---- infer<T>() / LlmError (Bloque C) ----
