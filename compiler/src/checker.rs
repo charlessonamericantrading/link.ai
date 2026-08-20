@@ -418,6 +418,16 @@ pub struct Checker {
     pub(crate) agents: HashMap<String, AgentDecl>,
     hover_target: Option<usize>,
     hover_result: std::cell::RefCell<Option<(usize, Type)>>,
+    /// Nombres de `type` que están siendo resueltos AHORA MISMO, en algún
+    /// punto de la pila de llamadas actual a `resolve_named_type_subst`
+    /// (ver ese método). Detecta ciclos (`type A = { b: B }` / `type B = {
+    /// a: A }`) antes de que la recursión eterna haga *stack overflow* real
+    /// -- confirmado con `linkc build` sobre exactamente ese par, no una
+    /// hipótesis. `RefCell` porque `resolve_type`/`resolve_type_subst` se
+    /// llaman con `&self` desde decenas de sitios (codegen, LSP, el
+    /// checker mismo) que no pueden pasar `&mut self` sin una
+    /// reestructuración mucho más grande de la que este bug amerita.
+    resolving_types: std::cell::RefCell<HashSet<String>>,
 }
 
 impl Checker {
@@ -439,6 +449,7 @@ impl Checker {
             agents: HashMap::new(),
             hover_target: None,
             hover_result: std::cell::RefCell::new(None),
+            resolving_types: std::cell::RefCell::new(HashSet::new()),
         };
         let mut errors = Vec::new();
 
@@ -1082,7 +1093,29 @@ impl Checker {
                         if !args.is_empty() {
                             return Err(err(format!("'{name}' no es genérico, no toma argumentos de tipo")));
                         }
-                        let resolved = self.resolve_type_subst(&decl.ty, subst)?;
+                        // Guarda de ciclo: sin esto, `type A = { b: B }` /
+                        // `type B = { a: A }` hace *stack overflow* real --
+                        // `resolve_type_subst(&decl.ty, ..)` de abajo expande
+                        // el cuerpo del struct COMPLETO y EAGER, así que
+                        // resolver A entra a B, que entra a A de nuevo, sin
+                        // fondo. `insert` devuelve `false` si `name` ya
+                        // estaba en el conjunto -- ese es el ciclo.
+                        if !self.resolving_types.borrow_mut().insert(name.to_string()) {
+                            return Err(err(format!(
+                                "'{name}' es un tipo recursivo (se referencia a sí mismo, directa o indirectamente) -- Link.ai todavía no soporta tipos recursivos"
+                            )));
+                        }
+                        // `resolved` se captura ANTES de propagar el error
+                        // (nada de `?` acá todavía) para que `remove` corra
+                        // siempre, incluso si esta resolución falla por
+                        // cualquier otro motivo -- si no, un error a mitad
+                        // de camino dejaría `name` atascado en el conjunto
+                        // para siempre, y CUALQUIER resolución futura (no
+                        // cíclica) de este mismo `Checker` lo reportaría
+                        // como recursivo por error.
+                        let resolved = self.resolve_type_subst(&decl.ty, subst);
+                        self.resolving_types.borrow_mut().remove(name);
+                        let resolved = resolved?;
                         Ok(match resolved {
                             Type::Struct { fields, .. } => Type::Struct { name: Some(name.to_string()), fields },
                             other => other, // alias a un tipo no-struct, ej. `type Id = Int`
@@ -3130,6 +3163,91 @@ mod tests {
         let program = parse(tokens).unwrap_or_else(|e| panic!("{e:?}"));
         let offset = src.find(needle).unwrap_or_else(|| panic!("'{needle}' no aparece en el source de prueba: {src}"));
         Checker::hover_type_at(&program, offset)
+    }
+
+    // ---- guarda de ciclo en resolve_type (stack overflow real antes de
+    // esta ronda -- ver resolving_types en la definición de Checker) ----
+
+    /// El caso que hacía *stack overflow* de verdad (confirmado con `linkc
+    /// build` sobre el binario, no solo con este test): dos `type` que se
+    /// referencian mutuamente. Antes de la guarda, `resolve_type_subst`
+    /// expandía el struct de A, que expandía el de B, que volvía a expandir
+    /// el de A, sin fondo.
+    #[test]
+    fn tipos_mutuamente_recursivos_dan_error_no_stack_overflow() {
+        let result = check_source("type A = { b: B }\ntype B = { a: A }\nfn f(x: A) -> Int { 1 }");
+        assert!(result.is_err());
+        let msg = format!("{:?}", result.unwrap_err());
+        assert!(msg.contains("recursivo"), "{msg}");
+    }
+
+    /// Un `type` que se referencia a sí mismo directamente (la forma de una
+    /// lista enlazada) cae en el mismo caso -- Link.ai no soporta tipos
+    /// recursivos todavía, así que esto es un error claro, no un intento de
+    /// expandir infinitamente su propia definición.
+    #[test]
+    fn tipo_auto_referenciado_da_error_no_stack_overflow() {
+        let result = check_source("type Node = { id: Int, next: Node? }\nfn f(x: Node) -> Int { 1 }");
+        assert!(result.is_err());
+        let msg = format!("{:?}", result.unwrap_err());
+        assert!(msg.contains("recursivo"), "{msg}");
+    }
+
+    /// Lo que la guarda NO debe romper: una referencia repetida al MISMO
+    /// tipo en dos campos distintos no es un ciclo -- cada resolución
+    /// termina (y se saca del conjunto) antes de que empiece la próxima.
+    #[test]
+    fn referencia_repetida_al_mismo_tipo_no_es_un_falso_positivo() {
+        let result = check_source(
+            r#"
+type Address = { street: String }
+type Person = { home: Address, work: Address }
+fn f(p: Person) -> Int { 1 }
+"#,
+        );
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    /// Ni una cadena de dependencias de varios niveles sin ciclo real
+    /// (A -> B -> C, cada una distinta).
+    #[test]
+    fn cadena_de_dependencias_sin_ciclo_sigue_funcionando() {
+        let result = check_source(
+            r#"
+type A = { b: B }
+type B = { c: C }
+type C = { n: Int }
+fn f(x: A) -> Int { 1 }
+"#,
+        );
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    /// Después de que UNA resolución cíclica falla, el `Checker` sigue
+    /// sirviendo para resolver tipos NO relacionados -- el `remove` tiene
+    /// que correr aunque la resolución interna haya fallado, si no
+    /// `resolving_types` quedaría con `A` atascado para siempre y
+    /// cualquier uso futuro de `A` (cíclico o no) fallaría igual.
+    #[test]
+    fn el_checker_se_recupera_despues_de_un_ciclo_para_tipos_no_relacionados() {
+        let result = check_source(
+            r#"
+type A = { b: B }
+type B = { a: A }
+type Simple = { n: Int }
+fn f(x: A) -> Int { 1 }
+fn g(s: Simple) -> Int { s.n }
+"#,
+        );
+        // El programa entero sigue siendo inválido (A/B son recursivos),
+        // pero el punto de este test es que ese error no arrastra a
+        // `Simple` con él -- `resolving_types` quedó limpio después de A/B.
+        let errors = result.unwrap_err();
+        assert!(errors.iter().any(|e| e.to_string().contains("recursivo")));
+        assert!(
+            !errors.iter().any(|e| e.to_string().contains("Simple")),
+            "un tipo no relacionado no debería reportarse como recursivo: {errors:?}"
+        );
     }
 
     // ---- hover de expresión arbitraria (GRAMMAR.md §3.24) ----
