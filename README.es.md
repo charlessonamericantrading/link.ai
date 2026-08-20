@@ -4,7 +4,7 @@
 > **Un solo lenguaje. Un solo sistema de tipos. Cero desincronización. Diseñado para Agentes de IA y Desarrolladores.**
 
 [![Licencia: MIT](https://img.shields.io/badge/Licencia-MIT-blue.svg)](LICENSE)
-[![Pruebas: 587 Exitosas](https://img.shields.io/badge/Pruebas-587%20Pasadas-brightgreen.svg)](compiler)
+[![Pruebas: 599 Exitosas](https://img.shields.io/badge/Pruebas-599%20Pasadas-brightgreen.svg)](compiler)
 [![Compilador: Rust 2021](https://img.shields.io/badge/Compilador-Rust-orange.svg)](compiler)
 [![Protocolo MCP: v1.0](https://img.shields.io/badge/MCP-Servidor%20Nativo-purple.svg)](SPEC.md)
 

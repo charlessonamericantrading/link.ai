@@ -414,6 +414,14 @@ fn render_stmt(stmt: &Stmt, states: &[StateDecl], ctx: &RenderCtx) -> String {
             out.push('}');
             out
         }
+        // `parallel` (Bloque B v0) es una construcción del intérprete
+        // (hilos de SO reales) -- el checker lo prohíbe fuera de un `fn`/
+        // `rpc`/`agent` (nunca dentro de un `component`, ver
+        // checker.rs::check_parallel_stmt), así que un programa que
+        // compiló nunca llega hasta acá con uno de estos. El comentario es
+        // un placeholder sintácticamente válido en JS, no un error --
+        // mismo criterio que `Expr::Match => "/* match */"` más abajo.
+        Stmt::Parallel { .. } => "/* parallel no soportado dentro de un component */".to_string(),
     }
 }
 
@@ -505,6 +513,9 @@ fn stmt_needs_async(stmt: &Stmt, ctx: &RenderCtx) -> bool {
         Stmt::Return(Some(e)) => expr_needs_async(&e.node, ctx),
         Stmt::Return(None) => false,
         Stmt::While { cond, body } => expr_needs_async(&cond.node, ctx) || block_needs_async(body, ctx),
+        // Nunca aparece dentro de un `component` en un programa que
+        // compiló -- ver la nota en `render_stmt`.
+        Stmt::Parallel { .. } => false,
     }
 }
 

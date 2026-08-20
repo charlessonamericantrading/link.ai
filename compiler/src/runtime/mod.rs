@@ -5,6 +5,7 @@
 
 pub mod db;
 mod llm;
+mod parallel;
 pub mod postgres;
 pub mod server;
 pub mod session;
@@ -315,6 +316,60 @@ pub(crate) fn eval_block(
                     }
                 }
             },
+            // Bloque B v0 (parallel.rs) -- los argumentos de cada binding
+            // se evalúan ACÁ, contra `local`, en el hilo principal (pueden
+            // leer variables de afuera, llamar otras `fn`) ANTES de
+            // extraer la forma `LeafCall` y lanzar los hilos reales; nada
+            // de `Env`/`Checker` cruza a esos hilos, solo los `String` ya
+            // evaluados. `check_parallel_stmt` (checker.rs) ya garantizó
+            // que cada `value` es sintácticamente `http.get`/`http.post`.
+            Stmt::Parallel { bindings, .. } => {
+                let mut calls = Vec::with_capacity(bindings.len());
+                for (name, value) in bindings {
+                    let Expr::Call { callee, args } = &value.node else {
+                        return Err(err("'parallel': binding con una forma que el checker debería haber rechazado (no es una llamada)"));
+                    };
+                    let Expr::FieldAccess { field, .. } = &callee.node else {
+                        return Err(err("'parallel': binding con una forma que el checker debería haber rechazado (no es http.get/post)"));
+                    };
+                    let arg_vs = args
+                        .iter()
+                        .map(|a| eval_expr(a, &local, db, fns, checker, sessions, current_token, step_budget))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let leaf = match field.as_str() {
+                        "get" => match arg_vs.first() {
+                            Some(Value::Str(url)) => parallel::LeafCall::Get { url: url.clone() },
+                            _ => return Err(err("'parallel': http.get requiere un argumento URL String")),
+                        },
+                        "post" => match (arg_vs.first(), arg_vs.get(1)) {
+                            (Some(Value::Str(url)), Some(Value::Str(body))) => {
+                                parallel::LeafCall::Post { url: url.clone(), body: body.clone() }
+                            }
+                            _ => return Err(err("'parallel': http.post requiere argumentos (URL: String, body: String)")),
+                        },
+                        other => {
+                            return Err(err(format!(
+                                "'parallel': '{other}' no es http.get/http.post (el checker debería haberlo rechazado)"
+                            )))
+                        }
+                    };
+                    calls.push((name.clone(), leaf));
+                }
+                let results = parallel::run_parallel(calls);
+                // Primer error EN ORDEN DE DECLARACIÓN, no el primero que
+                // terminó -- `results` preserva el orden de `bindings`
+                // (ver la doc de `run_parallel`), así que esto es
+                // determinístico sin importar qué llamada respondió antes.
+                for (name, outcome) in &results {
+                    if let Err(msg) = outcome {
+                        return Err(err(format!("'parallel': el binding '{name}' falló: {msg}")));
+                    }
+                }
+                for (name, outcome) in results {
+                    let text = outcome.expect("ya se descartaron los Err arriba");
+                    local.insert(name, cell(Value::Str(text)));
+                }
+            }
         }
     }
     match &block.tail {
@@ -3587,5 +3642,85 @@ mod tests {
         let program = crate::parser::parse(crate::lexer::tokenize(code).unwrap()).unwrap();
         let summary = run_program_tests(&program).expect("ejecucion de tests");
         assert_eq!(summary.passed, 1, "{:?}", summary.failed);
+    }
+
+    // ---- parallel { ... } (Bloque B v0) ----
+
+    /// Un servidor HTTP local mínimo que devuelve SIEMPRE el mismo cuerpo
+    /// -- alcanza para confirmar que cada binding de `parallel` recibe la
+    /// respuesta de SU PROPIA URL, no la de otro, sin depender de red real.
+    fn spawn_echo_server(body: &'static str) -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind puerto efimero");
+        let port = listener.local_addr().expect("local_addr").port();
+        drop(listener);
+        let server = tiny_http::Server::http(("127.0.0.1", port)).expect("levantar servidor mock");
+        std::thread::spawn(move || {
+            if let Ok(request) = server.recv() {
+                let _ = request.respond(tiny_http::Response::from_string(body));
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    /// El test que de verdad importa: los DOS bindings resuelven a la
+    /// respuesta correcta de SU PROPIA URL -- si `eval_block` los mezclara
+    /// (ej. por un bug de orden entre `calls`/`results`), esto lo
+    /// detectaría, algo que un test de timing (ya verificado a mano contra
+    /// el binario real, ver el historial de esta sesión) no puede probar.
+    #[test]
+    fn parallel_liga_cada_binding_con_la_respuesta_de_su_propia_url() {
+        let url_a = spawn_echo_server("respuesta-a");
+        let url_b = spawn_echo_server("respuesta-b");
+        let code = format!(
+            r#"
+        service S with Net {{
+            rpc f() -> String {{
+                parallel {{
+                    a = http.get("{url_a}");
+                    b = http.get("{url_b}");
+                }}
+                a + "-" + b
+            }}
+        }}
+        test "cada binding tiene su propia respuesta" {{
+            assert(S.f() == "respuesta-a-respuesta-b");
+        }}
+        "#
+        );
+        let program = crate::parser::parse(crate::lexer::tokenize(&code).unwrap()).unwrap();
+        let summary = run_program_tests(&program).expect("ejecucion de tests");
+        assert_eq!(summary.passed, 1, "{:?}", summary.failed);
+    }
+
+    /// Si UNO de los dos falla (nada escuchando en el puerto), el bloque
+    /// entero falla -- no se "pierde" el error de una llamada que corrió
+    /// en un hilo aparte.
+    #[test]
+    fn parallel_con_una_llamada_que_falla_falla_el_bloque_entero() {
+        let url_ok = spawn_echo_server("ok");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let code = format!(
+            r#"
+        service S with Net {{
+            rpc f() -> String {{
+                parallel {{
+                    a = http.get("{url_ok}");
+                    b = http.get("http://127.0.0.1:{dead_port}/");
+                }}
+                a + b
+            }}
+        }}
+        test "una falla tumba el bloque" {{
+            let r = S.f();
+            assert(true);
+        }}
+        "#
+        );
+        let program = crate::parser::parse(crate::lexer::tokenize(&code).unwrap()).unwrap();
+        let summary = run_program_tests(&program).expect("ejecucion de tests");
+        assert_eq!(summary.failed.len(), 1, "{:?}", summary.failed);
+        assert!(summary.failed[0].1.contains("'parallel'"), "{:?}", summary.failed[0].1);
     }
 }

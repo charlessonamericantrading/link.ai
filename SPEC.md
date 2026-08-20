@@ -278,6 +278,47 @@ para verificar el circuito completo (schema, request, reintento, parseo)
 contra un servidor local, sin tocar la red real ni gastar una sola llamada
 de verdad.
 
+### 6.2 Concurrencia Estructurada Acotada (`parallel { ... }`)
+
+> **Estado:** implementado y verificado -- cada binding corre en un hilo de
+> sistema operativo real, verificado con temporización real (dos llamadas
+> de ~1s cada una completan el bloque en ~1s, no ~2s). **v0 acota
+> `parallel` a `http.get`/`http.post`** -- ni `infer(...)`, ni `db`, ni
+> ninguna otra expresión.
+
+```link
+service S with Net {
+    rpc fetchTwo(u1: String, u2: String) -> String {
+        parallel {
+            a = http.get(u1);
+            b = http.get(u2);
+        }
+        a + b
+    }
+}
+```
+
+Cada binding de un `parallel` queda disponible después del bloque como si
+fuera un `let` inmutable, con el tipo que `http.get`/`http.post` ya
+sintetizan (`String`). El primer error de red se reporta en **orden de
+declaración** de los bindings, nunca en orden de qué llamada terminó
+primero -- con timing de red real ese orden cambia de corrida en corrida, y
+el resultado de un programa no debería.
+
+**Por qué está acotado a `http.get`/`http.post` en v0:** el intérprete de
+Link.ai usa `Rc<RefCell<_>>` para el entorno de variables (`Env`) y para
+varios campos internos de `Checker` -- ninguno de los dos es `Send`, así
+que no pueden cruzar a un hilo nuevo sin una reescritura mucho más grande
+del intérprete (`Rc`→`Arc`, `RefCell`→`Mutex`, evaluada y descartada para
+v0). Restringir cada binding a ser SINTÁCTICAMENTE una llamada hoja a
+`http.get`/`http.post` -- nunca una variable que resuelva a lo mismo, nunca
+`infer(...)`, nunca `db` -- es lo que hace posible lanzar hilos de SO
+reales de todos modos: los argumentos (siempre `String`) se evalúan en el
+hilo principal ANTES de lanzar nada, y lo único que cruza a cada hilo hijo
+es ese `String` ya evaluado, dueño de sus propios datos. `infer(...)`
+queda fuera de v0 por la misma razón: validar la respuesta del modelo
+necesita `&Checker` completo, no solo un `String`.
+
 ---
 
 ## 7. Pipeline del Compilador y Targets de Emisión

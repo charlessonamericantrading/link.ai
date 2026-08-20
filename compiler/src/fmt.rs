@@ -65,6 +65,7 @@ pub fn format_source(src: &str) -> Result<String, String> {
             TokenKind::If => out.push_str("if"),
             TokenKind::Else => out.push_str("else"),
             TokenKind::While => out.push_str("while"),
+            TokenKind::Parallel => out.push_str("parallel"),
             TokenKind::Match => out.push_str("match"),
             TokenKind::Return => out.push_str("return"),
             TokenKind::Test => out.push_str("test"),
@@ -179,6 +180,7 @@ fn needs_space_before(prev: &TokenKind, curr: &TokenKind) -> bool {
             | TokenKind::If
             | TokenKind::Else
             | TokenKind::While
+            | TokenKind::Parallel
             | TokenKind::Match
             | TokenKind::Return
             | TokenKind::Test

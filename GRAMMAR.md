@@ -17,7 +17,7 @@ EscapeSeq       = '\n' | '\t' | '\"' | '\\' | '\u' HexDigit HexDigit HexDigit He
 
 Keyword         = "type" | "enum" | "service" | "rpc" | "stream" | "match"
                 | "import" | "from" | "pub" | "const" | "fn" | "let" | "mut"
-                | "return" | "if" | "else" | "while" | "test" | "true" | "false"
+                | "return" | "if" | "else" | "while" | "parallel" | "test" | "true" | "false"
                 | "null" | "component" | "state" | "view" | "onMount" | "for"
                 | "in" | "await" | "async" | "capability" | "with" | "agent" ;
 
@@ -140,6 +140,7 @@ Stmt            = LetStmt
                 | AssignStmt
                 | ReturnStmt
                 | WhileStmt
+                | ParallelStmt
                 | ExprStmt ;
 
 LetStmt         = "let" [ "mut" ] Ident [ ":" TypeExpr ] "=" Expr ";" ;
@@ -147,6 +148,12 @@ AssignStmt      = Expr "=" Expr ";" ;
 ReturnStmt      = "return" [ Expr ] ";" ;
 WhileStmt       = "while" Expr Block ;
 ExprStmt        = Expr ";" ;
+
+/// Bloque B v0 (SPEC.md §6.2): cada `Expr` tiene que ser sintácticamente
+/// `http.get(...)`/`http.post(...)` (verificado por el checker, no por
+/// esta gramática) -- corre en su propio hilo de SO, todos se unen antes
+/// de seguir.
+ParallelStmt    = "parallel" "{" { Ident "=" Expr ";" } "}" ;
 
 Expr            = NullCoalescingExpr ;
 NullCoalescingExpr = LogicalOrExpr { "??" LogicalOrExpr } ;

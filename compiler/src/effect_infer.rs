@@ -844,6 +844,19 @@ impl<'a> Walker<'a> {
                 self.walk_expr(cond);
                 self.walk_block(body);
             }
+            // Bloque B v0: cada binding es SIEMPRE `http.get`/`http.post`
+            // (el checker ya lo garantiza, ver check_parallel_stmt) --
+            // caminarlo como una expresión cualquiera alcanza para que
+            // `walk_call` le atribuya `Net.fetch` gratis, sin ningún caso
+            // especial de capacidades acá. Que las llamadas corran
+            // concurrentes en runtime no cambia QUÉ capacidades requieren
+            // estáticamente, solo CUÁNDO se ejecutan.
+            Stmt::Parallel { bindings, .. } => {
+                for (name, value) in bindings {
+                    self.walk_expr(value);
+                    self.bind(name, Root::Other);
+                }
+            }
         }
     }
 
@@ -1206,6 +1219,16 @@ service S with Llm {
     fn env_get_public_marca_env_public() {
         let t = infer(r#"fn f() -> String? { env.getPublic("X") }"#);
         assert_eq!(t.required(&NodeId::Fn("f".into())), CapSet::from([Cap::Env(crate::effects::EnvOp::Public)]));
+    }
+
+    /// Bloque B v0: cada binding de `parallel` es una llamada de expresión
+    /// normal para el walker -- caminarla ya le atribuye `Net.fetch`, sin
+    /// ningún caso especial de capacidades (solo `walk_stmt` necesitó un
+    /// brazo nuevo, no este archivo entero).
+    #[test]
+    fn parallel_marca_net_fetch() {
+        let t = infer(r#"fn f(u1: String, u2: String) -> String { parallel { a = http.get(u1); b = http.get(u2); } a }"#);
+        assert_eq!(t.required(&NodeId::Fn("f".into())), CapSet::from([Cap::Net(NetOp::Fetch)]));
     }
 
     #[test]

@@ -903,6 +903,7 @@ impl Parser {
                 TokenKind::Let => stmts.push(self.parse_let_stmt()?),
                 TokenKind::Return => stmts.push(self.parse_return_stmt()?),
                 TokenKind::While => stmts.push(self.parse_while_stmt()?),
+                TokenKind::Parallel => stmts.push(self.parse_parallel_stmt()?),
                 // `identifier =` (y no `==`, ya son tokens distintos) es una
                 // asignación -- se detecta con 1 token de lookahead antes de
                 // caer al parseo genérico de expresión, igual que la
@@ -1016,6 +1017,30 @@ impl Parser {
         let body = self.parse_block()?;
         let span = merge(start, self.prev_span());
         Ok(Spanned { node: Stmt::While { cond, body }, span })
+    }
+
+    /// `parallel { a = http.get(u1); b = http.get(u2); }` (Bloque B v0).
+    /// Sintaxis deliberadamente angosta: solo `ident "=" expr ";"`
+    /// repetido, nada de `let`/`mut`/tipo -- cada binding es SIEMPRE
+    /// inmutable y su tipo sale de sintetizar la llamada, igual que un
+    /// `let` sin anotar. La restricción real (que `expr` tenga que ser
+    /// `http.get`/`http.post`) no se valida acá -- eso es
+    /// `checker.rs::check_parallel_stmt`, el parser solo construye el AST.
+    fn parse_parallel_stmt(&mut self) -> Result<Spanned<Stmt>, ParseError> {
+        let start = self.span();
+        self.eat(&TokenKind::Parallel)?;
+        self.eat(&TokenKind::LBrace)?;
+        let mut bindings = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            let name = self.eat_ident()?;
+            self.eat(&TokenKind::Equals)?;
+            let value = self.parse_expr()?;
+            self.eat(&TokenKind::Semi)?;
+            bindings.push((name, value));
+        }
+        self.eat(&TokenKind::RBrace)?;
+        let span = merge(start, self.prev_span());
+        Ok(Spanned { node: Stmt::Parallel { bindings, span }, span })
     }
 
     fn parse_expr(&mut self) -> Result<Spanned<Expr>, ParseError> {

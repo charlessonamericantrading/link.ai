@@ -235,6 +235,10 @@ fn block_has_return(block: &Block) -> bool {
         // "esconder" un return de este bloque -- mismo tratamiento
         // (GRAMMAR.md §3.15).
         Stmt::While { cond, body } => expr_has_return(&cond.node) || block_has_return(body),
+        // Cada binding de un `parallel` está restringido a una llamada
+        // hoja (`http.get`/`http.post`, ver check_parallel_stmt) -- nunca
+        // un `Block` que pudiera esconder un `return`.
+        Stmt::Parallel { .. } => false,
     }) || block.tail.as_deref().is_some_and(|e| expr_has_return(&e.node))
 }
 
@@ -1467,7 +1471,61 @@ impl Checker {
                 }
                 self.check_block(body, &Type::Void, local)
             }
+            Stmt::Parallel { bindings, .. } => self.check_parallel_stmt(bindings, local),
         }
+    }
+
+    /// `parallel { a = http.get(url1); b = http.get(url2); }` (Bloque B v0).
+    ///
+    /// Cada `value` tiene que ser SINTÁCTICAMENTE `http.get(...)` o
+    /// `http.post(...)` -- no una variable que resuelva a lo mismo, no un
+    /// `if`/closure que en algún camino termine llamando a eso, la forma
+    /// LITERAL nada más. No es una limitación arbitraria del checker: es lo
+    /// que hace posible que `runtime/parallel.rs` lance un hilo de SO real
+    /// por binding sin necesitar compartir `Env` ni `Checker` entre hilos
+    /// (ninguno de los dos es `Send` -- ver la nota de módulo ahí). Con la
+    /// forma restringida a una llamada hoja, lo único que cruza al hilo es
+    /// la URL ya evaluada (un `String`, trivialmente `Send`), y lo único
+    /// que vuelve es el `String` de la respuesta.
+    ///
+    /// `infer(...)` NO está permitido acá todavía -- necesitaría `&Checker`
+    /// para validar el schema de la respuesta contra `T`, y `Checker` tiene
+    /// campos `RefCell` (`resolving_types`, `infer_types`, `hover_result`)
+    /// que lo vuelven `!Sync` igual que `Env`. Extenderlo a `infer` es
+    /// trabajo real y separado (o bien un `Checker` clonable/thread-safe
+    /// para este caso puntual, o bien separar la validación de schema de
+    /// `&Checker` completo), no algo que quepa en este mismo cambio.
+    ///
+    /// Compartida entre `check_stmt` (modo ⇐) y `synth_stmt` (modo ⇒): la
+    /// validación no depende de ningún tipo esperado externo.
+    fn check_parallel_stmt(&self, bindings: &[(String, Spanned<Expr>)], local: &mut Env) -> Result<(), CheckError> {
+        let mut seen = HashSet::new();
+        for (name, value) in bindings {
+            if !seen.insert(name.as_str()) {
+                return Err(err(format!(
+                    "'{name}' ya está ligado en este mismo 'parallel' -- cada binding necesita un nombre distinto"
+                ))
+                .with_span(value.span));
+            }
+            let is_leaf_http_call = matches!(
+                &value.node,
+                Expr::Call { callee, .. }
+                    if matches!(
+                        &callee.node,
+                        Expr::FieldAccess { base, field }
+                            if matches!(&base.node, Expr::Ident(m) if m == "http") && (field == "get" || field == "post")
+                    )
+            );
+            if !is_leaf_http_call {
+                return Err(err(
+                    "'parallel' (Bloque B v0) solo acepta 'http.get(...)'/'http.post(...)' como cuerpo directo de cada binding -- ninguna otra expresión, ni siquiera una variable que resuelva a lo mismo (ver la nota de check_parallel_stmt)",
+                )
+                .with_span(value.span));
+            }
+            let ty = self.synth_expr(value, local)?;
+            local.insert(name.clone(), immutable(ty));
+        }
+        Ok(())
     }
 
     /// Todo lo que aparece en la firma de un `rpc`/`stream` viaja de verdad
@@ -1599,6 +1657,7 @@ impl Checker {
                 self.check_expr(cond, &Type::Bool, local)?;
                 self.check_block(body, &Type::Void, local)
             }
+            Stmt::Parallel { bindings, .. } => self.check_parallel_stmt(bindings, local),
         }
     }
 
@@ -3306,6 +3365,81 @@ mod tests {
         let program = parse(tokens).unwrap_or_else(|e| panic!("{e:?}"));
         let offset = src.find(needle).unwrap_or_else(|| panic!("'{needle}' no aparece en el source de prueba: {src}"));
         Checker::hover_type_at(&program, offset)
+    }
+
+    // ---- parallel { ... } (Bloque B v0, concurrencia acotada) ----
+
+    #[test]
+    fn parallel_bien_formado_con_http_get_tipa() {
+        assert!(check_source(
+            "service S with Net { rpc f(u1: String, u2: String) -> String { parallel { a = http.get(u1); b = http.get(u2); } a + b } }"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn parallel_con_http_post_tipa() {
+        assert!(check_source(
+            "service S with Net { rpc f(u: String, b: String) -> String { parallel { r = http.post(u, b); } r } }"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn parallel_sin_with_net_es_rechazado() {
+        let msg = format!(
+            "{:?}",
+            check_source("service S { rpc f(u: String) -> String { parallel { a = http.get(u); } a } }").unwrap_err()
+        );
+        assert!(msg.contains("Net"), "{msg}");
+    }
+
+    /// La restricción central: cada binding tiene que ser SINTÁCTICAMENTE
+    /// una llamada hoja, no una variable que resuelva a lo mismo -- es lo
+    /// que hace posible lanzar hilos reales sin compartir `Env`/`Checker`.
+    #[test]
+    fn parallel_con_binding_que_no_es_llamada_hoja_es_rechazado() {
+        let msg = format!(
+            "{:?}",
+            check_source("service S with Net { rpc f(u: String) -> String { parallel { a = u; } a } }").unwrap_err()
+        );
+        assert!(msg.contains("http.get"), "{msg}");
+    }
+
+    /// `infer(...)` está explícitamente FUERA de v0 -- necesitaría
+    /// `&Checker` completo dentro del hilo hijo, que no es `Send`.
+    #[test]
+    fn parallel_con_infer_es_rechazado() {
+        let msg = format!(
+            "{:?}",
+            check_source(
+                "type T = { x: String }\nservice S with Net, Llm { rpc f(p: String) -> String { parallel { a = infer(p); } a } }"
+            )
+            .unwrap_err()
+        );
+        assert!(msg.contains("http.get"), "{msg}");
+    }
+
+    #[test]
+    fn parallel_con_nombres_duplicados_es_rechazado() {
+        let msg = format!(
+            "{:?}",
+            check_source(
+                "service S with Net { rpc f(u1: String, u2: String) -> String { parallel { a = http.get(u1); a = http.get(u2); } a } }"
+            )
+            .unwrap_err()
+        );
+        assert!(msg.contains("ya está ligado"), "{msg}");
+    }
+
+    /// El resultado de cada binding se usa normal después del bloque, con
+    /// el tipo real que `http.get`/`http.post` sintetizan (`String`).
+    #[test]
+    fn parallel_liga_cada_binding_con_su_tipo_real_despues_del_bloque() {
+        assert!(check_source(
+            "service S with Net { rpc f(u: String) -> Int { parallel { a = http.get(u); } a.length() } }"
+        )
+        .is_ok());
     }
 
     // ---- env.getSecret / env.getPublic (SPEC.md §2, capability Env) ----

@@ -39,6 +39,13 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    /// Bloque B v0 (concurrencia estructurada, acotada): `parallel { a =
+    /// http.get(...); b = http.get(...); }` corre cada binding en su
+    /// propio hilo de SO y se une antes de seguir. Ver la nota de módulo
+    /// en `runtime/parallel.rs` para por qué está limitado a
+    /// `http.get`/`http.post` en v0 -- no `infer(...)` ni ninguna otra
+    /// expresión, `db`, ni variables del entorno externo.
+    Parallel,
     Test,
     True,
     False,
@@ -135,6 +142,7 @@ pub fn keyword_from_str(s: &str) -> Option<TokenKind> {
         "if" => TokenKind::If,
         "else" => TokenKind::Else,
         "while" => TokenKind::While,
+        "parallel" => TokenKind::Parallel,
         "test" => TokenKind::Test,
         "true" => TokenKind::True,
         "false" => TokenKind::False,

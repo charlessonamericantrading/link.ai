@@ -29,7 +29,7 @@
       "patterns": [
         {
           "name": "keyword.control.link",
-          "match": "\\b(if|else|while|match|return|for|in|await|async)\\b"
+          "match": "\\b(if|else|while|parallel|match|return|for|in|await|async)\\b"
         },
         {
           "name": "keyword.other.declaration.link",

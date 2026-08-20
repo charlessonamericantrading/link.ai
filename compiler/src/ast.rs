@@ -395,6 +395,17 @@ pub enum Stmt {
         cond: Spanned<Expr>,
         body: Block,
     },
+    /// `parallel { a = http.get(url1); b = http.get(url2); }` (Bloque B v0)
+    /// -- cada binding corre en su propio hilo de SO, todos se unen antes
+    /// de seguir. Cada `value` tiene que ser SINTÁCTICAMENTE una llamada a
+    /// `http.get`/`http.post` (verificado en checker.rs) -- es lo que hace
+    /// posible lanzar hilos reales sin tocar `Env`/`Checker` (ninguno de
+    /// los dos es `Send`, ver runtime/parallel.rs). Después del bloque,
+    /// cada `name` queda ligado en el scope que sigue, como un `let`.
+    Parallel {
+        bindings: Vec<(String, Spanned<Expr>)>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

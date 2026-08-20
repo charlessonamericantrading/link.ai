@@ -187,6 +187,14 @@ fn emit_stmt(stmt: &ast::Stmt, ctx: &mut WasmFuncCtx, func: &mut Function) -> Re
             }
             func.instruction(&Instruction::Return);
         }
+        // `parallel` (Bloque B v0) hace hilos de SO reales y llamadas HTTP
+        // -- ninguna de las dos cosas existe en WASM puro sin importar
+        // funciones del host, que este emisor no genera. Mismo criterio que
+        // el resto de este archivo: "solo funciones/escalares", nada de
+        // I/O.
+        ast::Stmt::Parallel { .. } => {
+            return Err("el codegen wasm nativo no soporta 'parallel' (hace llamadas HTTP reales, fuera del alcance de 'solo funciones/escalares')".to_string());
+        }
     }
     Ok(())
 }
