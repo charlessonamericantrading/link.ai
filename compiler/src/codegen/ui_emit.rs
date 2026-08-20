@@ -303,18 +303,36 @@ fn decapitalize(s: &str) -> String {
     }
 }
 
+/// `class` y `for` son atributos HTML válidos pero palabras reservadas de
+/// JS -- React los expone bajo otro nombre (`className`, `htmlFor`). Sin
+/// esto, cada elemento del árbol de vista con `class="..."` fallaba contra
+/// los tipos reales de `@types/react` (`Property 'class' does not exist...
+/// Did you mean 'className'?`), verificado con `npx tsc --noEmit` sobre
+/// los 4 ejemplos del repo -- eran, con diferencia, el error más frecuente
+/// de toda la salida generada.
+fn react_attr_name(name: &str) -> &str {
+    match name {
+        "class" => "className",
+        "for" => "htmlFor",
+        other => other,
+    }
+}
+
 fn render_view_node(node: &ViewNode, indent: usize, states: &[StateDecl], ctx: &RenderCtx) -> String {
     let pad = "  ".repeat(indent);
     match node {
         ViewNode::Element(el) => {
             let mut out = format!("{}<{}", pad, el.tag);
             for attr in &el.attributes {
+                let name = react_attr_name(&attr.name);
                 match &attr.value {
                     JsxAttrValue::StringLit(s) => {
-                        out.push_str(&format!(" {}=\"{}\"", attr.name, s));
+                        out.push_str(&format!(" {}=\"{}\"", name, s));
                     }
                     JsxAttrValue::Expr(e) => {
-                        out.push_str(&format!(" {}={{{}}}", attr.name, render_expr(&e.node, states, ctx)));
+                        let rendered = render_on_change_closure(attr.name.as_str(), &e.node, states, ctx)
+                            .unwrap_or_else(|| render_expr(&e.node, states, ctx));
+                        out.push_str(&format!(" {}={{{}}}", name, rendered));
                     }
                 }
             }
@@ -556,6 +574,55 @@ fn render_struct_lit(
     }
 }
 
+/// `onChange={|value: String| { ... }}` (GRAMMAR.md/SPEC.md ejemplos del
+/// checkbox y del input de texto) modela el handler como si recibiera el
+/// VALOR ya resuelto -- no el evento crudo del DOM. React entrega un
+/// `ChangeEvent<HTMLInputElement>`, cuyo valor real está en
+/// `.target.value` (o `.target.checked` para un checkbox). Sin este puente,
+/// `newTitle = value;` dentro del closure terminaba asignando el objeto
+/// evento entero al estado -- compilaba a `setNewTitle(e)` con `e` siendo
+/// el `ChangeEvent`, no el string (`TS2345`, confirmado con `npx tsc
+/// --noEmit`).
+///
+/// Solo aplica a la cláusula `onChange` (nunca a `onClick` y similares,
+/// que si reciben el evento crudo sin traducir -- ningún ejemplo del repo
+/// lee campos del evento ahí, y el checker no distingue "manejadores de
+/// evento" como categoría propia). El tipo declarado del ÚNICO parámetro
+/// decide qué extraer: `Bool` -> `.checked`, cualquier otro tipo -> `.value`
+/// (`String` es el caso real hoy; el resto de HTML expone su valor como
+/// string igual, así que es el fallback razonable). Sin anotación de tipo
+/// en el parámetro no hay forma de decidir -- se cae al render genérico
+/// (`None`, ver el call site en `render_view_node`), documentado como
+/// límite en vez de adivinar.
+fn render_on_change_closure(attr_name: &str, expr: &Expr, states: &[StateDecl], ctx: &RenderCtx) -> Option<String> {
+    if attr_name != "onChange" {
+        return None;
+    }
+    let Expr::Closure { params, body } = expr else { return None };
+    let [p] = params.as_slice() else { return None };
+    let extract = match &p.ty {
+        Some(TypeExpr::Named(name, _, _)) if name == "Bool" => "__domEvent.target.checked",
+        Some(_) => "__domEvent.target.value",
+        None => return None,
+    };
+    let needs_async = block_needs_async(body, ctx);
+    let async_kw = if needs_async { "async " } else { "" };
+    // Parámetro externo sintético (`__domEvent`, no `e`): el autor del
+    // `.link` puede haber elegido `e` como nombre de SU parámetro (pasa en
+    // `todo_app.link`) -- reusar ese nombre para el evento crudo chocaría
+    // (`const e = e.target...`, un error de sintaxis real, no solo de
+    // shadowing).
+    let mut out = format!("{async_kw}(__domEvent) => {{\n  const {} = {};\n", p.name, extract);
+    for stmt in &body.stmts {
+        out.push_str(&format!("  {}\n", render_stmt(&stmt.node, states, ctx)));
+    }
+    if let Some(tail) = &body.tail {
+        out.push_str(&format!("  return {};\n", render_expr(&tail.node, states, ctx)));
+    }
+    out.push('}');
+    Some(out)
+}
+
 fn render_closure(params: &[ClosureParam], body: &Block, states: &[StateDecl], ctx: &RenderCtx) -> String {
     let params_str = params.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
     let needs_async = block_needs_async(body, ctx);
@@ -618,7 +685,20 @@ fn render_type_expr(ty: &TypeExpr) -> String {
             format!("[{}]", items_str)
         }
         TypeExpr::Function(params, ret) => {
-            let params_str = params.iter().map(render_type_expr).collect::<Vec<_>>().join(", ");
+            // `TypeExpr::Function` (GRAMMAR.md §2.1 `FunctionType`) solo
+            // lleva tipos, nunca nombres de parámetro -- eso es correcto en
+            // la firma de un `fn`/`rpc`, pero acá esto renderiza la POSICIÓN
+            // DE TIPO de una prop como `onToggle: fn(Int, Bool) -> Void`.
+            // `(number, boolean) => void` en TS interpreta cada tipo pelado
+            // como un NOMBRE de parámetro sin anotar (`Parameter has a name
+            // but no type`) -- hace falta un nombre sintético por posición
+            // para que sea una posición de tipo válida.
+            let params_str = params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("arg{}: {}", i, render_type_expr(p)))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!("({}) => {}", params_str, render_type_expr(ret))
         }
         TypeExpr::Union(members) => {
@@ -761,5 +841,82 @@ component Panel {
     fn sin_tipos_de_dominio_no_hay_import_de_contract() {
         let out = emit("component Panel { view { <div>{\"x\"}</div> } }");
         assert!(!out.contains("from './contract'"), "{out}");
+    }
+
+    /// `class` es un atributo HTML valido pero palabra reservada de JS --
+    /// React solo entiende `className`. Sin esto, cada elemento con
+    /// `class="..."` fallaba contra `@types/react` real.
+    #[test]
+    fn class_se_traduce_a_classname() {
+        let out = emit(r#"component Panel { view { <div class="a b">{"x"}</div> } }"#);
+        assert!(out.contains("className=\"a b\""), "{out}");
+        assert!(!out.contains(" class="), "{out}");
+    }
+
+    /// Un tipo función en posición de prop (`fn(Int, Bool) -> Void`) solo
+    /// lleva tipos, nunca nombres -- hace falta un nombre sintético por
+    /// posición para que TS no lo lea como "parámetro sin tipo".
+    #[test]
+    fn tipo_funcion_en_props_nombra_sus_parametros() {
+        let out = emit(
+            r#"
+component Card(onToggle: (Int, Bool) -> Void) {
+    view { <div>{"x"}</div> }
+}
+"#,
+        );
+        assert!(out.contains("onToggle: (arg0: number, arg1: boolean) => void"), "{out}");
+    }
+
+    /// El caso real que motivó el puente de `onChange`: el handler recibe
+    /// el VALOR ya resuelto en el modelo de Link.ai (`|v: String| { ... }`),
+    /// no el `ChangeEvent` crudo de React -- sin el puente, asignar ese
+    /// parámetro a un state guardaba el evento entero, no el string.
+    #[test]
+    fn on_change_de_string_extrae_target_value() {
+        let out = emit(
+            r#"
+component Panel with Dom {
+    state texto: String = ""
+    view {
+        <input onChange={|v: String| { texto = v; }} />
+    }
+}
+"#,
+        );
+        assert!(out.contains("(__domEvent) => {"), "{out}");
+        assert!(out.contains("const v = __domEvent.target.value;"), "{out}");
+        assert!(out.contains("setTexto(v)"), "{out}");
+    }
+
+    /// Un checkbox extrae `.checked`, no `.value` -- el tipo declarado del
+    /// parámetro (`Bool`) es lo que decide cuál.
+    #[test]
+    fn on_change_de_bool_extrae_target_checked() {
+        let out = emit(
+            r#"
+component Panel with Dom {
+    state activo: Bool = false
+    view {
+        <input type="checkbox" onChange={|v: Bool| { activo = v; }} />
+    }
+}
+"#,
+        );
+        assert!(out.contains("const v = __domEvent.target.checked;"), "{out}");
+    }
+
+    /// El puente es exclusivo de `onChange` -- un `onClick` recibe el
+    /// evento crudo sin traducir, tal cual antes.
+    #[test]
+    fn on_click_no_recibe_el_puente_de_on_change() {
+        let out = emit(
+            r#"
+component Panel(onSelect: (Int) -> Void) {
+    view { <button onClick={|_: String| { onSelect(1); }}>{"ir"}</button> }
+}
+"#,
+        );
+        assert!(!out.contains("__domEvent"), "{out}");
     }
 }
