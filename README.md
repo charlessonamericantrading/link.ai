@@ -4,7 +4,7 @@
 > **One single language. One type system. Zero sync mismatch. Engineered for AI Agents and Humans.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Tests: 523 Passing](https://img.shields.io/badge/Tests-523%20Passing-brightgreen.svg)](compiler)
+[![Tests: 531 Passing](https://img.shields.io/badge/Tests-531%20Passing-brightgreen.svg)](compiler)
 [![Language: Rust 2021](https://img.shields.io/badge/Compiler-Rust-orange.svg)](compiler)
 [![MCP Protocol: v1.0](https://img.shields.io/badge/MCP-Native%20Stdio%20Server-purple.svg)](SPEC.md)
 
